@@ -135,7 +135,13 @@ impl ApiResources {
                 }
                 ResourceUpdate::AddFontInstance(ref mut instance) => {
                     let shared_font_key = self.fonts.font_keys.map_key(&instance.font_key);
-                    assert!(self.fonts.templates.has_font(&shared_font_key));
+                    // The template can be missing if the parent failed to read it
+                    // (shmem/OTS failure); drop the instance instead of panicking.
+                    if !self.fonts.templates.has_font(&shared_font_key) {
+                        warn!("AddFontInstance {:?} without font template {:?}",
+                              instance.key, instance.font_key);
+                        continue;
+                    }
                     // AddFontInstance will only be processed here, not in the resource cache, so it
                     // is safe to take the options rather than clone them.
                     let base = BaseFontInstance::new(
