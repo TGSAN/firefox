@@ -139,7 +139,8 @@ ifndef rustflags_sancov
 # Never enable when coverage is enabled to work around https://github.com/rust-lang/rust/issues/90045.
 ifndef MOZ_CODE_COVERAGE
 ifeq (,$(findstring gkrust_gtest,$(RUST_LIBRARY_FILE)))
-cargo_rustc_flags += -Clto$(if $(filter full,$(MOZ_LTO_RUST_CROSS)),=fat)
+# wasm-ld: LTO drops encoding_c statics (UTF_8_ENCODING) that C++ links against.
+cargo_rustc_flags += $(if $(findstring emscripten,$(RUST_TARGET)),,-Clto$(if $(filter full,$(MOZ_LTO_RUST_CROSS)),=fat))
 endif
 # We need -Cembed-bitcode=yes for all crates when using -Clto.
 RUSTFLAGS += -Cembed-bitcode=yes
