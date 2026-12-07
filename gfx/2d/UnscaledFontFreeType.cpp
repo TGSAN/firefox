@@ -21,6 +21,8 @@
 
 #ifdef MOZ_WIDGET_ANDROID
 #  include <linux/magic.h>
+#endif
+#if defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_HEADLESS)
 #  include <sys/vfs.h>
 #endif
 

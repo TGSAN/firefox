@@ -441,7 +441,7 @@ bool Factory::ValidateUnscaledFontDescriptor(FontType aType,
     case FontType::FONTCONFIG:
       return UnscaledFontFontconfig::ValidateFontDescriptor(
           aName, aNameLength, aResultName, aIndex);
-#elif defined(MOZ_WIDGET_ANDROID)
+#elif defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_HEADLESS)
     case FontType::FREETYPE:
       return UnscaledFontFreeType::ValidateFontDescriptor(aName, aNameLength,
                                                           aResultName, aIndex);

@@ -834,7 +834,7 @@ static bool ValidateFontDescriptor(wr::Vec<uint8_t>& aBytes,
       gfx::FontType::MAC
 #elif defined(MOZ_WIDGET_GTK)
       gfx::FontType::FONTCONFIG
-#elif defined(MOZ_WIDGET_ANDROID)
+#elif defined(MOZ_WIDGET_ANDROID) || defined(MOZ_WIDGET_HEADLESS)
       gfx::FontType::FREETYPE
 #else
       gfx::FontType::UNKNOWN
