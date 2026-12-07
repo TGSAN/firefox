@@ -25,7 +25,7 @@ tags = "fullscreen"
 skip-if = [
   "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11'",
   "os == 'mac' && os_version == '10.15' && arch == 'x86_64' && opt", # Bug 1853186
-  "os == 'mac' && os_version == '15.30' && arch == 'aarch64' && opt", # Bug 1853186
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Bug 1853186
 ]
 
 ["browser_contextmenu_add_search_engine.js"]
@@ -41,6 +41,9 @@ skip-if = [
   "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11' && socketprocess_networking",
   "os == 'win'", # Bug 1719856
 ]
+
+["browser_contextmenu_blocked_image_protocols.js"]
+support-files = ["file_blocked_image_protocols.html"]
 
 ["browser_contextmenu_bookmark_link_text.js"]
 skip-if = [

@@ -6,6 +6,7 @@
 
 #include "mozilla/ipc/Endpoint.h"
 #include "mozilla/layers/APZInputBridge.h"
+#include "mozilla/layers/APZThreadUtils.h"
 #include "mozilla/layers/CompositorBridgeParent.h"
 #include "mozilla/layers/IAPZCTreeManager.h"
 #include "InputData.h"
@@ -203,11 +204,58 @@ mozilla::ipc::IPCResult APZInputBridgeParent::RecvProcessUnhandledEvent(
   return IPC_OK();
 }
 
+mozilla::ipc::IPCResult APZInputBridgeParent::RecvSetKeyboardMap(
+    const KeyboardMap& aKeyboardMap) {
+  mTreeManager->InputBridge()->SetKeyboardMap(aKeyboardMap);
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult APZInputBridgeParent::RecvSetDPI(
+    const float& aDpiValue) {
+  mTreeManager->InputBridge()->SetDPI(aDpiValue);
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult APZInputBridgeParent::RecvSetBrowserGestureResponse(
+    const uint64_t& aInputBlockId, const BrowserGestureResponse& aResponse) {
+  mTreeManager->InputBridge()->SetBrowserGestureResponse(aInputBlockId,
+                                                         aResponse);
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult APZInputBridgeParent::RecvStartAutoscroll(
+    const ScrollableLayerGuid& aGuid, const ScreenPoint& aAnchorLocation) {
+  mTreeManager->InputBridge()->StartAutoscroll(aGuid, aAnchorLocation);
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult APZInputBridgeParent::RecvStopAutoscroll(
+    const ScrollableLayerGuid& aGuid) {
+  mTreeManager->InputBridge()->StopAutoscroll(aGuid);
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult APZInputBridgeParent::RecvSetLongTapEnabled(
+    const bool& aTapGestureEnabled) {
+  mTreeManager->InputBridge()->SetLongTapEnabled(aTapGestureEnabled);
+
+  return IPC_OK();
+}
+
 void APZInputBridgeParent::ActorDestroy(ActorDestroyReason aWhy) {
-  StaticMonitorAutoLock lock(CompositorBridgeParent::sIndirectLayerTreesLock);
-  CompositorBridgeParent::LayerTreeState& state =
-      CompositorBridgeParent::sIndirectLayerTrees[mLayersId];
-  state.mApzInputBridgeParent = nullptr;
+  // EnsureLayerTreeStateUnderLock mirrors the previous sIndirectLayerTrees[]
+  // access (insert-or-get), so this stays a behavior-preserving translation.
+  CompositorBridgeParent::WithIndirectLayerTreesLock(
+      [&](const StaticMonitorAutoLock& aProofOfLock) {
+        CompositorBridgeParent::EnsureLayerTreeStateUnderLock(mLayersId,
+                                                              aProofOfLock)
+            .mApzInputBridgeParent = nullptr;
+      });
   // We shouldn't need it after this
   mTreeManager = nullptr;
 }

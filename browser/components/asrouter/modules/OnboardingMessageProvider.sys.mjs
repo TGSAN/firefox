@@ -87,6 +87,12 @@ const BASE_MESSAGES = () => [
             {
               type: "SET_DEFAULT_BROWSER",
             },
+            {
+              type: "BLOCK_MESSAGE",
+              data: {
+                id: "MENU_MESSAGE_DEFAULT_CTA_ILLUSTRATION_LAYOUT",
+              },
+            },
           ],
         },
       },
@@ -98,7 +104,7 @@ const BASE_MESSAGES = () => [
       },
     },
     targeting:
-      "source == 'app_menu' && os.isWindows && os.windowsVersion >= 10 && !isDefaultBrowserUncached && !hasActiveEnterprisePolicies && 'browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features' | preferenceValue != false",
+      "source == 'app_menu' && os.isWindows && os.windowsVersion >= 10 && !isDefaultBrowser && !hasActiveEnterprisePolicies && 'browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features' | preferenceValue != false",
     trigger: {
       id: "menuOpened",
     },
@@ -134,6 +140,12 @@ const BASE_MESSAGES = () => [
             {
               type: "PIN_FIREFOX_TO_TASKBAR",
             },
+            {
+              type: "BLOCK_MESSAGE",
+              data: {
+                id: "MENU_MESSAGE_DEFAULT_CTA_ILLUSTRATION_LAYOUT",
+              },
+            },
           ],
         },
       },
@@ -145,7 +157,7 @@ const BASE_MESSAGES = () => [
       },
     },
     targeting:
-      "source == 'app_menu' && os.isMac && !isDefaultBrowserUncached && !hasActiveEnterprisePolicies && 'browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features' | preferenceValue != false",
+      "source == 'app_menu' && os.isMac && !isDefaultBrowser && !hasActiveEnterprisePolicies && 'browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features' | preferenceValue != false",
     trigger: {
       id: "menuOpened",
     },
@@ -3201,7 +3213,6 @@ const BASE_MESSAGES = () => [
             position: "center",
             screen_style: {
               width: "560px",
-              maxHeight: "495px",
               overflow: "auto",
             },
             dismiss_button: { size: "small", action: { dismiss: true } },
@@ -3212,6 +3223,33 @@ const BASE_MESSAGES = () => [
                 subtitle: { string_id: "aiwindow-feedback-what-worked-well" },
                 style: { marginBlock: "0" },
                 data: { id: "feedback-text", rows: 4, character_limit: 1000 },
+              },
+              {
+                type: "textbox",
+                style: { marginBlock: "8px 0" },
+                header: {
+                  title: { string_id: "aiwindow-feedback-preview-report" },
+                  alternateTitle: {
+                    string_id: "aiwindow-feedback-preview-report",
+                  },
+                },
+                data: {
+                  id: "chat-log-preview",
+                  content: "",
+                  style: {
+                    backgroundColor: "#F9F9FB",
+                    maxHeight: "130px",
+                  },
+                },
+              },
+              {
+                type: "content-toggle",
+                data: {
+                  id: "page-content-toggle",
+                  label: {
+                    string_id: "aiwindow-feedback-include-page-content",
+                  },
+                },
               },
             ],
             above_button_content: [
@@ -3240,6 +3278,7 @@ const BASE_MESSAGES = () => [
               action: {
                 type: "MULTI_ACTION",
                 collectTextInput: true,
+                collectContentToggleState: true,
                 navigate: true,
                 data: { actions: [] },
               },
@@ -3274,7 +3313,6 @@ const BASE_MESSAGES = () => [
             position: "center",
             screen_style: {
               width: "560px",
-              maxHeight: "495px",
               overflow: "auto",
             },
             dismiss_button: { size: "small", action: { dismiss: true } },
@@ -3332,6 +3370,33 @@ const BASE_MESSAGES = () => [
                 style: { marginBlock: "0" },
                 data: { id: "feedback-text", rows: 4, character_limit: 1000 },
               },
+              {
+                type: "textbox",
+                style: { marginBlock: "8px 0" },
+                header: {
+                  title: { string_id: "aiwindow-feedback-preview-report" },
+                  alternateTitle: {
+                    string_id: "aiwindow-feedback-preview-report",
+                  },
+                },
+                data: {
+                  id: "chat-log-preview",
+                  content: "",
+                  style: {
+                    backgroundColor: "#F9F9FB",
+                    maxHeight: "130px",
+                  },
+                },
+              },
+              {
+                type: "content-toggle",
+                data: {
+                  id: "page-content-toggle",
+                  label: {
+                    string_id: "aiwindow-feedback-include-page-content",
+                  },
+                },
+              },
             ],
             above_button_content: [
               {
@@ -3360,6 +3425,7 @@ const BASE_MESSAGES = () => [
                 type: "MULTI_ACTION",
                 collectSelect: true,
                 collectTextInput: true,
+                collectContentToggleState: true,
                 navigate: true,
                 data: { actions: [] },
               },

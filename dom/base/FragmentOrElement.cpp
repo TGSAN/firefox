@@ -289,6 +289,18 @@ nsresult nsIContent::LookupNamespaceURIInternal(
   return NS_ERROR_FAILURE;
 }
 
+nsIContent* nsIContent::GetInclusiveEditableAncestor() const {
+  if (IsEditable()) {
+    return const_cast<nsIContent*>(this);
+  }
+  for (auto* const content : AncestorsOfType<nsIContent>()) {
+    if (content->IsEditable()) {
+      return content;
+    }
+  }
+  return nullptr;
+}
+
 nsAtom* nsIContent::GetLang() const {
   for (const Element* element = GetAsElementOrParentElement(); element;
        element = element->GetParentElement()) {
@@ -380,8 +392,10 @@ static inline JSObject* GetJSObjectChild(nsWrapperCache* aCache) {
 }
 
 static bool NeedsScriptTraverse(nsINode* aNode) {
-  return aNode->PreservingWrapper() && aNode->GetWrapperPreserveColor() &&
-         !aNode->HasKnownLiveWrapperAndDoesNotNeedTracing(aNode);
+  if (aNode->PreservingWrapper() && aNode->GetWrapperPreserveColor()) {
+    return !aNode->HasKnownLiveWrapperAndDoesNotNeedTracing(aNode);
+  }
+  return aNode->IsDocument() && !aNode->HasNothingToTrace(aNode);
 }
 
 //----------------------------------------------------------------------
@@ -747,9 +761,8 @@ void FragmentOrElement::nsExtendedDOMSlots::TraverseExtendedSlots(
   if (mAnimations) {
     mAnimations->Traverse(aCb);
   }
-  if (mRadioGroupContainer) {
-    RadioGroupContainer::Traverse(mRadioGroupContainer.get(), aCb);
-  }
+  ImplCycleCollectionTraverse(aCb, mRadioGroupContainer,
+                              "mExtendedSlots->mRadioGroupContainer");
 }
 
 size_t FragmentOrElement::nsExtendedDOMSlots::SizeOfExcludingThis(

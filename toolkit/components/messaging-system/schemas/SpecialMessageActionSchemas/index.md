@@ -267,6 +267,10 @@ Windows only.
   // Only set Firefox as the default PDF handler if the current PDF handler is a
   // known browser.
   onlyIfKnownBrowser?: boolean;
+  // If the OS hands the stub PDF back to Firefox after the user picks Firefox
+  // in the open-with dialog, open a follow-up PDF in a new tab instead of
+  // suppressing the launch.
+  openInFirefox?: boolean;
 }
 ```
 
@@ -569,5 +573,17 @@ If the current tab is already in a tab group, this action creates a new tab and 
 ### `IPPROTECTION_ENROLL`
 
 Enrolls the user in IP Protection. Initiates a Firefox Accounts sign-in flow if needed, then enrolls and entitles the user, and opens the IP Protection panel.
+
+- args: (none)
+
+### `CONFIRM_LAUNCH_ON_LOGIN`
+
+Configures Firefox to launch on Windows login.
+
+- args: (none)
+
+### `REMOVE_LAUNCH_ON_LOGIN`
+
+Removes Firefox from Windows login items.
 
 - args: (none)

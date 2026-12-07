@@ -735,6 +735,13 @@ void XPCJSRuntime::TraceAdditionalNativeGrayRoots(JSTracer* trc) {
   XPCWrappedNativeScope::TraceWrappedNativesInAllScopes(this, trc);
 }
 
+static CompartmentPrivate::RemoteProxyMap& RemoteProxyMapForScope(
+    XPCWrappedNativeScope* aScope) {
+  CompartmentPrivate* priv = CompartmentPrivate::Get(aScope->Compartment());
+  MOZ_ASSERT(priv);
+  return priv->GetRemoteProxyMap();
+}
+
 void XPCJSRuntime::TraverseAdditionalNativeRoots(
     nsCycleCollectionNoteRootCallback& cb) {
   XPCWrappedNativeScope::SuspectAllWrappers(cb);
@@ -743,6 +750,19 @@ void XPCJSRuntime::TraverseAdditionalNativeRoots(
   for (auto* wjs : mSubjectToFinalizationWJS) {
     MOZ_DIAGNOSTIC_ASSERT(wjs->IsSubjectToFinalization());
     cb.NoteXPCOMRoot(ToSupports(wjs), parti);
+  }
+
+  // There is a one-to-one mapping between XPCWrappedNativeScope and
+  // CompartmentPrivate, so iterating over mWrappedNativeScopes visits every
+  // remote proxy map.
+  for (XPCWrappedNativeScope* scope : mWrappedNativeScopes) {
+    auto& map = RemoteProxyMapForScope(scope);
+    for (auto iter = map.iter(); !iter.done(); iter.next()) {
+      JSObject* proxy = iter.get().value().unbarrieredGet();
+      if (JS::ObjectIsMarkedGray(proxy) || cb.WantAllTraces()) {
+        cb.NoteJSRoot(proxy);
+      }
+    }
   }
 }
 
@@ -774,6 +794,24 @@ void XPCJSRuntime::EndCycleCollectionCallback(CycleCollectorResults& aResults) {
 
 void XPCJSRuntime::DispatchDeferredDeletion(bool aContinuation, bool aPurge) {
   mAsyncSnowWhiteFreer->Start(aContinuation, aPurge);
+}
+
+void XPCJSRuntime::ClearWhiteJSWeakReferences(
+    JS::ShouldClearWeakRefTargetCallback aCallback, void* aData) {
+  CycleCollectedJSRuntime::ClearWhiteJSWeakReferences(aCallback, aData);
+
+  // There is a one-to-one mapping between XPCWrappedNativeScope and
+  // CompartmentPrivate, so iterating over mWrappedNativeScopes visits every
+  // remote proxy map.
+  for (XPCWrappedNativeScope* scope : mWrappedNativeScopes) {
+    auto& map = RemoteProxyMapForScope(scope);
+    for (auto iter = map.modIter(); !iter.done(); iter.next()) {
+      JSObject* proxy = iter.get().value().unbarrieredGet();
+      if (aCallback(JS::GCCellPtr(proxy), aData)) {
+        iter.remove();
+      }
+    }
+  }
 }
 
 void xpc_UnmarkSkippableJSHolders() {
@@ -1616,15 +1654,12 @@ static void ReportZoneStats(const JS::ZoneStats& zStats,
     MOZ_ASSERT(!zStats.isTotals);
     nsAutoCString desc;
     desc.AppendPrintf(
-        "String deduplication was stopped after 5 seconds because there "
-        "were too many strings (%zu total in this zone). The notable strings "
-        "listed above are only those seen before the cutoff.",
-        zStats.stringsTotalCount);
-    handleReport->Callback(
-        ""_ns,
-        pathPrefix + "strings/string(<deduplication-truncated>)/count"_ns,
-        nsIMemoryReporter::KIND_OTHER, nsIMemoryReporter::UNITS_COUNT,
-        zStats.stringsTotalCount, desc, data);
+        "Number of JS strings seen in zones where notable string detection was "
+        "cut off before it could finish.");
+    handleReport->Callback(""_ns, "js-notable-truncated-strings-count"_ns,
+                           nsIMemoryReporter::KIND_OTHER,
+                           nsIMemoryReporter::UNITS_COUNT,
+                           zStats.stringsTotalCount, desc, data);
   }
 
   const JS::ShapeInfo& shapeInfo = zStats.shapeInfo;

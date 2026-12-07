@@ -74,6 +74,7 @@ import mozilla.components.support.utils.ext.navigateToDefaultBrowserAppsSettings
 import mozilla.telemetry.glean.private.NoExtras
 import org.mozilla.fenix.BrowserDirection
 import org.mozilla.fenix.GleanMetrics.HomeScreen
+import org.mozilla.fenix.GleanMetrics.Vpn
 import org.mozilla.fenix.HomeActivity
 import org.mozilla.fenix.NavGraphDirections
 import org.mozilla.fenix.R
@@ -103,7 +104,6 @@ import org.mozilla.fenix.components.toolbar.ToolbarPosition
 import org.mozilla.fenix.compose.snackbar.SnackbarState
 import org.mozilla.fenix.ext.application
 import org.mozilla.fenix.ext.components
-import org.mozilla.fenix.ext.getRootView
 import org.mozilla.fenix.ext.hideToolbar
 import org.mozilla.fenix.ext.isOnline
 import org.mozilla.fenix.ext.nav
@@ -144,6 +144,7 @@ import org.mozilla.fenix.home.topsites.controller.DefaultTopSiteController
 import org.mozilla.fenix.home.topsites.getTopSitesConfig
 import org.mozilla.fenix.home.ui.Homepage
 import org.mozilla.fenix.home.ui.WallpaperBackground
+import org.mozilla.fenix.ipprotection.store.IPProtectionOnboardingPrompt
 import org.mozilla.fenix.messaging.DefaultMessageController
 import org.mozilla.fenix.messaging.FenixMessageSurfaceId
 import org.mozilla.fenix.messaging.MessagingFeature
@@ -260,6 +261,7 @@ class HomeFragment : Fragment() {
     private val topSitesBinding = ViewBoundFeatureWrapper<TopSitesBinding>()
     private val trackersBlockedFeature = ViewBoundFeatureWrapper<TrackersBlockedFeature>()
     private val ipProtectionWarningBinding = ViewBoundFeatureWrapper<IPProtectionWarningBinding>()
+    private val ipProtectionOnboardingPrompt = ViewBoundFeatureWrapper<IPProtectionOnboardingPrompt>()
 
     private val homepageEdgeToEdgeFeature = ViewBoundFeatureWrapper<HomepageEdgeToEdgeFeature>()
     private var qrScanFenixFeature: ViewBoundFeatureWrapper<QrScanFenixFeature>? =
@@ -521,7 +523,7 @@ class HomeFragment : Fragment() {
         initReviewPromptBinding(view = view)
         initTabsCleanupFeature(view = view)
         initSnackbarBinding(view = view)
-        initIpProtectionWarningBinding(view = view)
+        initIpProtectionBindings(view = view)
 
         privacyNoticeBannerStore = PrivacyNoticeBannerStore(
             initialState = PrivacyNoticeBannerState(
@@ -551,7 +553,7 @@ class HomeFragment : Fragment() {
         )
     }
 
-    @Suppress("LongMethod")
+    @Suppress("LongMethod", "CognitiveComplexMethod")
     private fun initComposeHomepage(
         view: ComposeView,
         activity: HomeActivity,
@@ -589,39 +591,56 @@ class HomeFragment : Fragment() {
                     settings.shouldShowMicrosurveyPrompt = microsurveyVisible
                 }
 
-                Scaffold(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .systemBarsPadding()
-                        .displayCutoutPadding()
-                        .imePadding(),
-                    topBar = {
-                        if (isToolbarAtTop) {
-                            toolbarView.Content()
-                        }
-                    },
-                    bottomBar = {
-                        if (isToolbarAtTop) {
-                            homeNavigationBar?.Content()
-                        } else {
-                            toolbarView.Content()
-                        }
-                    },
-                    containerColor = Color.Transparent,
-                ) { innerPadding ->
-                    HomeContent(
-                        appState = appState.value,
-                        privacyNoticeBannerState = privacyNoticeBannerState.value,
-                        settings = settings,
-                        innerPadding = innerPadding,
-                        microsurveyVisible = microsurveyVisible,
-                        microsurveyMessage = appState.value.messaging.messageToShow[
-                            FenixMessageSurfaceId.MICROSURVEY,
-                        ],
-                        onMicrosurveyDismiss = {
-                            activity.isMicrosurveyPromptDismissed.value = true
+                Box(modifier = Modifier.fillMaxSize().systemBarsPadding().displayCutoutPadding()) {
+                    if (!appState.value.mode.isPrivate) {
+                        WallpaperBackground(
+                            wallpaper = appState.value.wallpaperState.currentWallpaper,
+                            loadBitmap = components.useCases.wallpaperUseCases.loadBitmap::invoke,
+                            onLoadFailed = {
+                                requireComponents.settings.currentWallpaperTextColor = 0L
+                                showComposeSnackbar(
+                                    SnackbarState(
+                                        message = resources.getString(
+                                            R.string.wallpaper_select_error_snackbar_message,
+                                        ),
+                                    ),
+                                )
+                            },
+                        )
+                    }
+
+                    Scaffold(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .imePadding(),
+                        topBar = {
+                            if (isToolbarAtTop) {
+                                toolbarView.Content()
+                            }
                         },
-                    )
+                        bottomBar = {
+                            if (isToolbarAtTop) {
+                                homeNavigationBar?.Content()
+                            } else {
+                                toolbarView.Content()
+                            }
+                        },
+                        containerColor = Color.Transparent,
+                    ) { innerPadding ->
+                        HomeContent(
+                            appState = appState.value,
+                            privacyNoticeBannerState = privacyNoticeBannerState.value,
+                            settings = settings,
+                            innerPadding = innerPadding,
+                            microsurveyVisible = microsurveyVisible,
+                            microsurveyMessage = appState.value.messaging.messageToShow[
+                                FenixMessageSurfaceId.MICROSURVEY,
+                            ],
+                            onMicrosurveyDismiss = {
+                                activity.isMicrosurveyPromptDismissed.value = true
+                            },
+                        )
+                    }
                 }
 
                 LaunchedEffect(Unit) {
@@ -646,23 +665,6 @@ class HomeFragment : Fragment() {
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            if (!appState.mode.isPrivate) {
-                WallpaperBackground(
-                    wallpaper = appState.wallpaperState.currentWallpaper,
-                    loadBitmap = components.useCases.wallpaperUseCases.loadBitmap::invoke,
-                    onLoadFailed = {
-                        requireComponents.settings.currentWallpaperTextColor = 0L
-                        showComposeSnackbar(
-                            SnackbarState(
-                                message = resources.getString(
-                                    R.string.wallpaper_select_error_snackbar_message,
-                                ),
-                            ),
-                        )
-                    },
-                )
-            }
-
             Homepage(
                 state = HomepageState.build(
                     appState = appState,
@@ -877,10 +879,6 @@ class HomeFragment : Fragment() {
             findNavController().navigate(
                 BrowserFragmentDirections.actionGlobalTermsOfUseDialog(Surface.HOMEPAGE_NEW_TAB),
             )
-        } else if (requireComponents.ipProtectionManager.shouldShowIPProtectionPrompt()) {
-            findNavController().navigate(
-                BrowserFragmentDirections.actionGlobalIpProtectionDialog(IPProtectionSurface.HOMEPAGE),
-            )
         }
     }
 
@@ -892,8 +890,9 @@ class HomeFragment : Fragment() {
     }
 
     private fun initStoriesState() {
+        val components = context?.components ?: return
         lifecycleScope.launch(IO) {
-            val settings = requireComponents.settings
+            val settings = components.settings
 
             val showStories =
                 settings.showPocketRecommendationsFeature ||
@@ -902,19 +901,19 @@ class HomeFragment : Fragment() {
             val showSponsoredStories = showStories && settings.showPocketSponsoredStories
 
             if (showStories) {
-                requireComponents.appStore.dispatch(
+                components.appStore.dispatch(
                     ContentRecommendationsAction.ContentRecommendationsFetched(
-                        recommendations = requireComponents.core.pocketStoriesService.getContentRecommendations(),
+                        recommendations = components.core.pocketStoriesService.getContentRecommendations(),
                     ),
                 )
             } else {
-                requireComponents.appStore.dispatch(ContentRecommendationsAction.PocketStoriesClean)
+                components.appStore.dispatch(ContentRecommendationsAction.PocketStoriesClean)
             }
 
             if (showSponsoredStories) {
-                requireComponents.appStore.dispatch(
+                components.appStore.dispatch(
                     ContentRecommendationsAction.SponsoredContentsChange(
-                        sponsoredContents = requireComponents.core.pocketStoriesService.getSponsoredContents(),
+                        sponsoredContents = components.core.pocketStoriesService.getSponsoredContents(),
                     ),
                 )
             }
@@ -1208,19 +1207,36 @@ class HomeFragment : Fragment() {
                 tabsUseCases = requireComponents.useCases.tabsUseCases,
                 sendTabUseCases = SendTabUseCases(requireComponents.backgroundServices.accountManager),
                 customTabSessionId = null,
+                viewHasFocus = { view.hasWindowFocus() },
             ),
             owner = this,
             view = view,
         )
     }
 
-    private fun initIpProtectionWarningBinding(view: View) {
+    private fun initIpProtectionBindings(view: View) {
         ipProtectionWarningBinding.set(
             feature = IPProtectionWarningBinding(
                 store = requireComponents.ipProtection.store,
                 proxyUnavailable = {
+                    Vpn.proxyUnavailable.record()
                     findNavController().navigate(
                         HomeFragmentDirections.actionGlobalIpProtectionUnavailableDialog(),
+                    )
+                },
+            ),
+            owner = this,
+            view = view,
+        )
+
+        ipProtectionOnboardingPrompt.set(
+            feature = IPProtectionOnboardingPrompt(
+                repository = requireComponents.ipProtectionPromptRepository,
+                timeProvider = DefaultDateTimeProvider(),
+                store = requireComponents.ipProtection.store,
+                onShowOnboarding = {
+                    findNavController().navigate(
+                        HomeFragmentDirections.actionGlobalIpProtectionDialog(IPProtectionSurface.HOMEPAGE),
                     )
                 },
             ),
@@ -1294,7 +1310,7 @@ class HomeFragment : Fragment() {
             ),
             logoController = LogoController(
                 longFoxFeature = requireComponents.core.longFoxFeature,
-                container = requireActivity().getRootView() as? ViewGroup,
+                context = requireActivity(),
                 longFoxEnabled = requireComponents.settings.longfoxEnabled,
             ),
             sportsController = DefaultSportsController(

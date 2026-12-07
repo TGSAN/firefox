@@ -1341,6 +1341,7 @@ static nsRect ComputeInlineAbsoluteCBRect(const nsInlineFrame* aInlineFrame) {
 void nsBlockFrame::ReflowAbsoluteDescendantsInInlineFrame(
     nsPresContext* aPresContext, const ReflowInput& aReflowInput,
     ReflowOutput& aReflowOutput, nsReflowStatus& aStatus) {
+  bool foundAbspos = false;
   for (auto& line : Lines()) {
     if (line.IsBlock()) {
       // The block frame in this line is responsible for reflowing its abspos
@@ -1354,6 +1355,7 @@ void nsBlockFrame::ReflowAbsoluteDescendantsInInlineFrame(
     for (nsIFrame* kid : line.ChildFrames()) {
       if (auto kidOverflow = WalkInlineDescendantsToReflowAbsoluteFrames(
               kid, aPresContext, aReflowInput, aStatus)) {
+        foundAbspos = true;
         lineAbsposOverflow.UnionWithAbsoluteOverflowAreas(*kidOverflow +
                                                           kid->GetPosition());
       }
@@ -1372,6 +1374,12 @@ void nsBlockFrame::ReflowAbsoluteDescendantsInInlineFrame(
           lineAbsposOverflow);
     }
   }
+
+  if (!foundAbspos) {
+    // Remove NS_BLOCK_HAS_INLINE_ABSPOS_DESCENDANT bit if we didn't find any
+    // abspos descendants after a full walk over all our inline lines.
+    RemoveStateBits(NS_BLOCK_HAS_INLINE_ABSPOS_DESCENDANT);
+  }
 }
 
 Maybe<OverflowAreas> nsBlockFrame::WalkInlineDescendantsToReflowAbsoluteFrames(
@@ -1386,6 +1394,7 @@ Maybe<OverflowAreas> nsBlockFrame::WalkInlineDescendantsToReflowAbsoluteFrames(
   // absposOverflow accumulates overflow areas from the visited abspos
   // descendants, in aFrame's coordinate space.
   OverflowAreas absposOverflow;
+  bool foundAbspos = false;
 
   // Traverse aFrame's kids first. Each kid will give us back the overflow areas
   // from its own abspos descendants. We translate those to aFrame's coordinate
@@ -1394,31 +1403,35 @@ Maybe<OverflowAreas> nsBlockFrame::WalkInlineDescendantsToReflowAbsoluteFrames(
     if (auto absposOverflowFromKid =
             WalkInlineDescendantsToReflowAbsoluteFrames(
                 kid, aPresContext, aReflowInput, aStatus)) {
+      foundAbspos = true;
       absposOverflow.UnionWithAbsoluteOverflowAreas(*absposOverflowFromKid +
                                                     kid->GetPosition());
     }
   }
 
   if (nsInlineFrame* inlineFrame = do_QueryFrame(aFrame)) {
-    // If aFrames is an inline frame (or a subclass of inline frame), reflow its
+    // If aFrame is an inline frame (or a subclass of inline frame), reflow its
     // abspos kids, and accumulate their overflow areas.
     if (auto absposOverflowFromInlineFrame = ReflowAbsoluteFramesInInlineFrame(
             inlineFrame, aPresContext, aReflowInput, aStatus)) {
+      foundAbspos = true;
       absposOverflow.UnionWithAbsoluteOverflowAreas(
           *absposOverflowFromInlineFrame);
     }
   }
 
-  if (absposOverflow == OverflowAreas()) {
+  if (!foundAbspos) {
     return Nothing();
   }
 
-  // Update aFrame's overflow areas via FinishAndStoreOverflow() so that
-  // painting related properties are set correctly, e.g. setting
-  // PreEffectsBBoxProperty() in ComputeEffectsRect().
-  OverflowAreas frameOverflow = aFrame->GetOverflowAreas();
-  frameOverflow.UnionWithAbsoluteOverflowAreas(absposOverflow);
-  aFrame->FinishAndStoreOverflow(frameOverflow, aFrame->GetSize());
+  if (absposOverflow != OverflowAreas()) {
+    // Update aFrame's overflow areas via FinishAndStoreOverflow() so that
+    // painting related properties are set correctly, e.g. setting
+    // PreEffectsBBoxProperty() in ComputeEffectsRect().
+    OverflowAreas frameOverflow = aFrame->GetOverflowAreas();
+    frameOverflow.UnionWithAbsoluteOverflowAreas(absposOverflow);
+    aFrame->FinishAndStoreOverflow(frameOverflow, aFrame->GetSize());
+  }
 
   return Some(absposOverflow);
 }
@@ -1461,7 +1474,8 @@ Maybe<OverflowAreas> nsBlockFrame::ReflowAbsoluteFramesInInlineFrame(
 void nsBlockFrame::Reflow(nsPresContext* aPresContext, ReflowOutput& aMetrics,
                           const ReflowInput& aReflowInput,
                           nsReflowStatus& aStatus) {
-  if (IsHiddenByContentVisibilityOfInFlowParentForLayout()) {
+  if (IsHiddenByContentVisibilityOfInFlowParentForLayout() &&
+      !GetNextContinuation()) {
     FinishAndStoreOverflow(&aMetrics, aReflowInput.mStyleDisplay);
     return;
   }
@@ -1799,7 +1813,17 @@ void nsBlockFrame::Reflow(nsPresContext* aPresContext, ReflowOutput& aMetrics,
 
   // Reflow absolute descendants of inline absolute containing blocks after all
   // the lines are reflowed and placed.
+  //
+  // NS_BLOCK_HAS_INLINE_ABSPOS_DESCENDANT would have been set on us, if
+  // appropriate, when we reflowed our inline lines, by
+  // nsInlineFrame::MarkBlockAncestorHavingAbsoluteDescendants() (called from
+  // the Reflow() of an inline/ruby descendant that has abspos children), so it
+  // is up to date here. At the end of ReflowAbsoluteDescendantsInInlineFrame(),
+  // the bit will be cleared when no abspos descendant is found (we do not
+  // proactively traverse this block's subtree to clear the bit when an abspos
+  // frame is removed).
   if (StaticPrefs::layout_abspos_fragment_aware_inline_cb_enabled() &&
+      HasAnyStateBits(NS_BLOCK_HAS_INLINE_ABSPOS_DESCENDANT) &&
       !aReflowInput.WillReflowAgainForClearance() &&
       !aPresContext->HasPendingInterrupt()) {
     ReflowAbsoluteDescendantsInInlineFrame(aPresContext, aReflowInput, aMetrics,
@@ -3673,6 +3697,7 @@ bool nsBlockFrame::ReflowDirtyLines(BlockReflowState& aState) {
         RemoveFirstLine(nextInFlow->mLines, nextInFlow->mFrames, &pulledLine,
                         &pulledFrames);
         ClearLineCursors();
+        nextInFlow->ClearLineCursors();
       } else {
         // Grab an overflow line if there are any
         FrameLines* overflowLines = nextInFlow->GetOverflowLines();
@@ -3931,7 +3956,7 @@ bool nsBlockFrame::ReflowLine(BlockReflowState& aState, LineIterator aLine,
   // so we don't skip reflow this line.
   nsIFrame* firstChild = aLine->mFirstChild;
   if (firstChild->IsHiddenByContentVisibilityOfInFlowParentForLayout() &&
-      !HasAnyStateBits(NS_FRAME_OWNS_ANON_BOXES)) {
+      !HasAnyStateBits(NS_FRAME_OWNS_ANON_BOXES) && !GetNextContinuation()) {
     return false;
   }
 
@@ -4024,6 +4049,7 @@ nsIFrame* nsBlockFrame::PullFrameFrom(nsLineBox* aLine,
     MOZ_ASSERT(aLine == mLines.back());
     MOZ_ASSERT(aFromLine == aFromContainer->mLines.begin(),
                "should only pull from first line");
+    aFromContainer->ClearLineCursors();
     aFromContainer->mFrames.RemoveFrame(frame);
 
     // When pushing and pulling frames we need to check for whether any
@@ -4811,7 +4837,13 @@ void nsBlockFrame::ReflowBlockFrame(BlockReflowState& aState,
               mLines.after_insert(aLine, line);
             }
 
-            PushTruncatedLine(aState, aLine.next(), aKeepReflowGoing);
+            // We don't use PushTruncatedLine() here, as aLine.next() can be
+            // LinesEnd() here when the continuation already lives in our
+            // next in flow, and there is no pushed line to take a page name
+            // from.
+            PushLines(aState, aLine);
+            aState.mReflowStatus.SetIncomplete();
+            *aKeepReflowGoing = false;
 
             // If we need to reflow the continuation of the block child,
             // then we'd better reflow our continuation
@@ -5927,13 +5959,14 @@ void nsBlockFrame::PushLines(BlockReflowState& aState,
       // Mark all the overflow lines dirty so that they get reflowed when
       // they are pulled up by our next-in-flow.
 
-      nsLineBox* cursor = GetLineCursorForDisplay();
+      nsLineBox* cursorForDisplay = GetLineCursorForDisplay();
+      nsLineBox* cursorForQuery = GetLineCursorForQuery();
 
       // XXXldb Can this get called O(N) times making the whole thing O(N^2)?
       for (LineIterator line = overflowLines->mLines.begin(),
                         line_end = overflowLines->mLines.end();
            line != line_end; ++line) {
-        if (line == cursor) {
+        if (line == cursorForDisplay || line == cursorForQuery) {
           ClearLineCursors();
         }
         line->MarkDirty();
@@ -6921,6 +6954,9 @@ void nsBlockFrame::DidSetComputedStyle(ComputedStyle* aOldStyle) {
       // ancestor's float manager.
       RemoveStateBits(NS_BLOCK_BFC);
       MarkSameFloatManagerLinesDirty(this);
+    }
+    if (isBFC && !IsLineClampRoot(this)) {
+      ClearLineClampEllipsis();
     }
     AddOrRemoveStateBits(NS_BLOCK_BFC, isBFC);
   }
@@ -8316,7 +8352,8 @@ void nsBlockFrame::Init(nsIContent* aContent, nsContainerFrame* aParent,
   // NS_BLOCK_FLAGS_NON_INHERITED_MASK bits below.
   constexpr nsFrameState NS_BLOCK_FLAGS_MASK =
       NS_BLOCK_BFC | NS_BLOCK_HAS_FIRST_LETTER_STYLE |
-      NS_BLOCK_HAS_FIRST_LETTER_CHILD | NS_BLOCK_HAS_MARKER;
+      NS_BLOCK_HAS_FIRST_LETTER_CHILD | NS_BLOCK_HAS_MARKER |
+      NS_BLOCK_HAS_INLINE_ABSPOS_DESCENDANT;
 
   // This is the subset of NS_BLOCK_FLAGS_MASK that is NOT inherited
   // by default.  They should only be set on the first-in-flow.

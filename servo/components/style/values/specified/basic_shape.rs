@@ -26,7 +26,6 @@ use crate::values::specified::url::SpecifiedUrl;
 use crate::values::specified::{
     LengthPercentage, NoCalcPercentage, NonNegativeLengthPercentage, SVGPathData,
 };
-use crate::values::CSSFloat;
 use crate::Zero;
 use cssparser::{match_ignore_ascii_case, Parser};
 use std::fmt::{self, Write};
@@ -42,7 +41,8 @@ pub type ClipPath = generic::GenericClipPath<BasicShape, SpecifiedUrl>;
 pub type ShapeOutside = generic::GenericShapeOutside<BasicShape, Image>;
 
 /// A specified basic shape.
-pub type BasicShape = generic::GenericBasicShape<Angle, Position, LengthPercentage, BasicShapeRect>;
+pub type BasicShape =
+    generic::GenericBasicShape<Angle, AxisPosition, Position, LengthPercentage, BasicShapeRect>;
 
 /// The specified value of `inset()`.
 pub type InsetRect = generic::GenericInsetRect<LengthPercentage>;
@@ -61,10 +61,14 @@ pub type Polygon = generic::GenericPolygon<LengthPercentage>;
 
 /// The specified value of `PathOrShapeFunction`.
 pub type PathOrShapeFunction =
-    generic::GenericPathOrShapeFunction<Angle, Position, LengthPercentage>;
+    generic::GenericPathOrShapeFunction<Angle, AxisPosition, Position, LengthPercentage>;
 
 /// The specified value of `ShapeCommand`.
-pub type ShapeCommand = generic::GenericShapeCommand<Angle, Position, LengthPercentage>;
+pub type ShapeCommand =
+    generic::GenericShapeCommand<Angle, AxisPosition, Position, LengthPercentage>;
+
+/// The specified value for position type of `AxisEndPoint`.
+pub type AxisPosition = generic::AxisPosition<LengthPercentage>;
 
 /// The specified value of `xywh()`.
 /// Defines a rectangle via offsets from the top and left edge of the reference box, and a
@@ -438,10 +442,21 @@ impl Ellipse {
     ) -> Result<Self, ParseError<'i>> {
         let (semiaxis_x, semiaxis_y) = input
             .try_parse(|i| -> Result<_, ParseError> {
-                Ok((
-                    ShapeRadius::parse(context, i)?,
-                    ShapeRadius::parse(context, i)?,
-                ))
+                let s_x = ShapeRadius::parse(context, i)?;
+                let s_y = ShapeRadius::parse(context, i)?;
+                if !static_prefs::pref!("layout.css.ellipse-corners.enabled")
+                    && (matches!(
+                        s_x,
+                        ShapeRadius::ClosestCorner | ShapeRadius::FarthestCorner
+                    ) || matches!(
+                        s_y,
+                        ShapeRadius::ClosestCorner | ShapeRadius::FarthestCorner
+                    ))
+                {
+                    Err(i.new_custom_error(StyleParseErrorKind::UnspecifiedError))
+                } else {
+                    Ok((s_x, s_y))
+                }
             })
             .unwrap_or_default();
         let position = parse_at_position(context, input)?;
@@ -688,7 +703,7 @@ impl ToComputedValue for BasicShapeRect {
     }
 }
 
-impl generic::Shape<Angle, Position, LengthPercentage> {
+impl generic::Shape<Angle, AxisPosition, Position, LengthPercentage> {
     /// Parse the inner arguments of a `shape` function.
     /// shape() = shape(<fill-rule>? from <coordinate-pair>, <shape-command>#)
     fn parse_function_arguments<'i, 't>(
@@ -903,7 +918,7 @@ impl generic::CommandEndPoint<Position, LengthPercentage> {
     }
 }
 
-impl generic::AxisEndPoint<LengthPercentage> {
+impl generic::AxisEndPoint<AxisPosition, LengthPercentage> {
     /// Parse <horizontal-line-command>
     pub fn parse_hline<'i, 't>(
         context: &ParserContext,
@@ -963,40 +978,20 @@ impl generic::AxisEndPoint<LengthPercentage> {
 }
 
 impl ToComputedValue for generic::AxisPosition<LengthPercentage> {
-    type ComputedValue = generic::AxisPosition<ComputedLengthPercentage>;
+    type ComputedValue = ComputedLengthPercentage;
 
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
         match self {
-            Self::LengthPercent(lp) => {
-                Self::ComputedValue::LengthPercent(lp.to_computed_value(context))
-            },
+            Self::LengthPercent(lp) => lp.to_computed_value(context),
             Self::Keyword(word) => {
-                let lp =
-                    LengthPercentage::Percentage(NoCalcPercentage::new(word.as_percentage().0));
-                Self::ComputedValue::LengthPercent(lp.to_computed_value(context))
+                LengthPercentage::Percentage(NoCalcPercentage::new(word.as_percentage().0))
+                    .to_computed_value(context)
             },
         }
     }
 
     fn from_computed_value(computed: &Self::ComputedValue) -> Self {
-        match computed {
-            Self::ComputedValue::LengthPercent(lp) => {
-                Self::LengthPercent(LengthPercentage::from_computed_value(lp))
-            },
-            _ => unreachable!("Invalid state: computed value cannot be a keyword."),
-        }
-    }
-}
-
-impl ToComputedValue for generic::AxisPosition<CSSFloat> {
-    type ComputedValue = Self;
-
-    fn to_computed_value(&self, _context: &Context) -> Self {
-        *self
-    }
-
-    fn from_computed_value(computed: &Self) -> Self {
-        *computed
+        Self::LengthPercent(LengthPercentage::from_computed_value(computed))
     }
 }
 

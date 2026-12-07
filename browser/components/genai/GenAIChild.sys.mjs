@@ -11,10 +11,6 @@ XPCOMUtils.defineLazyPreferenceGetter(
   "browser.ml.chat.shortcuts.longPress"
 );
 
-ChromeUtils.defineESModuleGetters(lazy, {
-  ReaderMode: "moz-src:///toolkit/components/reader/ReaderMode.sys.mjs",
-});
-
 // Events to register after shortcuts are shown
 const HIDE_EVENTS = ["pagehide", "resize", "scroll"];
 
@@ -27,6 +23,7 @@ export class GenAIChild extends JSWindowActorChild {
   downTimeStamp = 0;
   debounceDelay = 200;
   pendingHide = false;
+  #compositionActive = false;
 
   /**
    * A flag that gets set when this actor is destroyed.
@@ -35,6 +32,8 @@ export class GenAIChild extends JSWindowActorChild {
 
   registerHideEvents() {
     this.document.addEventListener("selectionchange", this);
+    this.document.addEventListener("compositionstart", this);
+    this.document.addEventListener("compositionend", this);
     HIDE_EVENTS.forEach(ev =>
       this.contentWindow.addEventListener(ev, this, true)
     );
@@ -43,10 +42,13 @@ export class GenAIChild extends JSWindowActorChild {
 
   removeHideEvents() {
     this.document.removeEventListener("selectionchange", this);
+    this.document.removeEventListener("compositionstart", this);
+    this.document.removeEventListener("compositionend", this);
     HIDE_EVENTS.forEach(ev =>
       this.contentWindow?.removeEventListener(ev, this, true)
     );
     this.pendingHide = false;
+    this.#compositionActive = false;
   }
 
   handleEvent(event) {
@@ -113,11 +115,28 @@ export class GenAIChild extends JSWindowActorChild {
 
         break;
       }
+      case "compositionstart":
+        this.#compositionActive = true;
+        break;
+      case "compositionend":
+        this.#compositionActive = false;
+        break;
+      case "selectionchange":
+        if (this.#compositionActive) {
+          // Visually hide without calling sendHide()
+          // sendHide() triggers hidePopup() which issues a focus change event
+          // that breaking any active IME composition
+          if (this.pendingHide) {
+            this.sendAsyncMessage("GenAI:HideShortcuts", "selectionchange-ime");
+            this.removeHideEvents();
+          }
+        } else {
+          sendHide();
+        }
+        break;
       case "pagehide":
       case "resize":
       case "scroll":
-      case "selectionchange":
-        // Hide if selection might have shifted away from shortcuts
         sendHide();
         break;
     }
@@ -161,8 +180,6 @@ export class GenAIChild extends JSWindowActorChild {
    */
   async receiveMessage({ name, data }) {
     switch (name) {
-      case "GetReadableText":
-        return this.getContentText();
       case "AutoSubmit":
         return await this.autoSubmitClick(data);
       default:
@@ -267,24 +284,6 @@ export class GenAIChild extends JSWindowActorChild {
       // Disconnect once things stabilize
       win.setTimeout(() => observer.disconnect(), 2000);
     }
-  }
-
-  /**
-   * Get readable article text or whole innerText from the content side.
-   *
-   * @returns {string} text from the page
-   */
-  async getContentText() {
-    const win = this.browsingContext?.window;
-    const doc = win?.document;
-    const article = await lazy.ReaderMode.parseDocument(doc);
-    return {
-      readerMode: !!article?.textContent,
-      selection: (article?.textContent || doc?.body?.innerText || "")
-        .trim()
-        // Replace duplicate whitespace with either a single newline or space
-        .replace(/(\s*\n\s*)|\s{2,}/g, (_, newline) => (newline ? "\n" : " ")),
-    };
   }
 
   didDestroy() {

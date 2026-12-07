@@ -49,6 +49,8 @@ policy-CaptivePortal = Enable or disable captive portal support.
 
 policy-CertificatesDescription = Add certificates or use built-in certificates.
 
+policy-ClearOnShutdown = Clear browsing data when { -brand-short-name } closes.
+
 policy-ContentAnalysis = Enable or disable connection to data-loss-prevention agent.
 
 policy-Cookies = Allow or deny websites to set cookies.
@@ -59,6 +61,8 @@ policy-Containers = Set policies related to containers.
 policy-DisableAccounts = Disable account-based services, including sync.
 
 policy-DisabledCiphers = Disable ciphers.
+
+policy-DefaultBrowserSettingEnabled = Control whether the user can set { -brand-short-name } as the default browser.
 
 policy-DefaultDownloadDirectory = Set the default download directory.
 
@@ -88,9 +92,11 @@ policy-DisableForgetButton = Prevent access to the Forget button.
 
 policy-DisableFormHistory = Don’t remember search and form history.
 
+policy-DisableMacOSUserPolicies = Ignore policies from the user’s preferences and from user-scope configuration profiles on macOS.
+
 policy-DisablePrimaryPasswordCreation = If true, a Primary Password can’t be created.
 
-policy-DisablePasswordReveal = Do not allow passwords to be revealed in saved logins.
+policy-DisablePasswordReveal2 = Do not allow passwords to be revealed in saved logins or password fields.
 
 policy-DisablePrivateBrowsing = Disable Private Browsing.
 

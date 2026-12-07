@@ -19,6 +19,7 @@
 #include "js/PropertyAndElement.h"  // JS_DefineElement, JS_GetProperty, JS_GetPropertyById, JS_HasOwnProperty, JS_HasOwnPropertyById
 #include "js/Value.h"
 #include "js/experimental/TypedData.h"  // JS::ArrayBufferOrView
+#include "jsapi.h"
 #include "jsfriendapi.h"
 #include "mozIStorageStatement.h"
 #include "mozIStorageValueArray.h"
@@ -527,7 +528,7 @@ nsresult Key::DecodeJSValInternal(const EncodedDataType*& aPos,
 
     aVal.setObject(*date);
   } else if (*aPos - aTypeOffset == eFloat) {
-    aVal.setDouble(DecodeNumber(aPos, aEnd));
+    aVal.set(JS_NumberValue(DecodeNumber(aPos, aEnd)));
   } else if (*aPos - aTypeOffset == eBinary) {
     JSObject* arrayBufferObject = DecodeBinary(aPos, aEnd, aCx);
     if (!arrayBufferObject) {
@@ -1016,11 +1017,16 @@ Key::SetFromJSVal(JSContext* aCx, JS::Handle<JS::Value> aVal,
 
   const bool shouldInactivate = aTransaction && aTransaction->IsActive();
   if (shouldInactivate) {
-    aTransaction->TransitionToInactive();
+    aTransaction->TransitionToInactiveWithDeferral();
   }
   auto guard = MakeScopeExit([&]() {
-    if (shouldInactivate && !aTransaction->IsAborted()) {
-      aTransaction->TransitionToActive();
+    if (shouldInactivate) {
+      if (!aTransaction->IsAborted()) {
+        aTransaction->TransitionToActive();
+      } else {
+        aTransaction->DeactivateDeferral();
+        aTransaction->DrainDeferredResponses();
+      }
     }
   });
 

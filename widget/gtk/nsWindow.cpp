@@ -79,6 +79,7 @@
 #include "nsAppDirectoryServiceDefs.h"
 #include "nsAppRunner.h"
 #include "nsDragService.h"
+#include "nsDragServiceGtk.h"
 #include "nsGTKToolkit.h"
 #include "nsGtkKeyUtils.h"
 #include "nsGtkCursors.h"
@@ -223,6 +224,20 @@ static void scale_changed_cb(GtkWidget* widget, GParamSpec* aPSpec,
 static gboolean touch_event_cb(GtkWidget* aWidget, GdkEventTouch* aEvent);
 static gboolean generic_event_cb(GtkWidget* widget, GdkEvent* aEvent);
 static void widget_destroy_cb(GtkWidget* widget, gpointer user_data);
+
+/* shell D&D events */
+static gboolean drag_motion_event_cb(GtkWidget* aWidget,
+                                     GdkDragContext* aDragContext, gint aX,
+                                     gint aY, guint aTime, gpointer aData);
+static void drag_leave_event_cb(GtkWidget* aWidget,
+                                GdkDragContext* aDragContext, guint aTime,
+                                gpointer aData);
+static gboolean drag_drop_event_cb(GtkWidget* aWidget,
+                                   GdkDragContext* aDragContext, gint aX,
+                                   gint aY, guint aTime, gpointer aData);
+static void drag_data_received_event_cb(
+    GtkWidget* aWidget, GdkDragContext* aDragContext, gint aX, gint aY,
+    GtkSelectionData* aSelectionData, guint aInfo, guint aTime, gpointer aData);
 
 /* initialization static functions */
 static nsresult initialize_prefs(void);
@@ -1211,7 +1226,7 @@ void nsWindow::SetUserTimeAndStartupTokenForActivatedWindow() {
     return;
   }
 
-  mWindowActivationTokenFromEnv = toolkit->GetStartupToken();
+  mWindowActivationTokenFromEnv = toolkit->GetActivationToken();
   if (!mWindowActivationTokenFromEnv.IsEmpty()) {
     if (!GdkIsWaylandDisplay()) {
       gtk_window_set_startup_id(GTK_WINDOW(mShell),
@@ -1232,7 +1247,7 @@ void nsWindow::SetUserTimeAndStartupTokenForActivatedWindow() {
   // If we used the startup ID, that already contains the focus timestamp;
   // we don't want to reuse the timestamp next time we raise the window
   toolkit->SetFocusTimestamp(0);
-  toolkit->SetStartupToken(""_ns);
+  toolkit->SetActivationToken(""_ns);
 }
 
 /* static */
@@ -1328,7 +1343,7 @@ void nsWindow::SetFocus(Raise aRaise, mozilla::dom::CallerType aCallerType) {
         // token.
         if (GdkIsX11Display()) {
           nsGTKToolkit* toolkit = nsGTKToolkit::GetToolkit();
-          const auto& startupToken = toolkit->GetStartupToken();
+          const auto& startupToken = toolkit->GetActivationToken();
           if (!startupToken.IsEmpty()) {
             return static_cast<uint32_t>(GDK_CURRENT_TIME);
           }
@@ -4170,7 +4185,10 @@ nsCString nsWindow::GetPopupTypeName() {
 Window nsWindow::GetX11Window() {
 #ifdef MOZ_X11
   if (GdkIsX11Display()) {
-    return gdk_x11_window_get_xid(mGdkWindow);
+    // mGdkWindow is set on realize signal at nsWindow::Create()
+    // and removed on nsWindow::::Destroy(). Looks like we're painting
+    // outside of that rendering window.
+    return mGdkWindow ? gdk_x11_window_get_xid(mGdkWindow) : (Window) nullptr;
   }
 #endif
   return (Window) nullptr;
@@ -4404,6 +4422,14 @@ nsresult nsWindow::Create(nsIWidget* aParent, const LayoutDeviceIntRect& aRect,
   if (GdkIsWaylandDisplay()) {
     mSurface = new WaylandSurface();
     mSurface->Init();
+
+    // Child surfaces get scale from parent window so we need it to
+    // set it early.
+    if (parentnsWindow) {
+      WaylandSurfaceLock lock(mSurface);
+      mSurface->SetParentLocked(
+          lock, MOZ_WL_SURFACE(parentnsWindow->GetMozContainer()));
+    }
   }
   container = moz_container_new(this, mSurface);
 #else
@@ -4484,6 +4510,23 @@ nsresult nsWindow::Create(nsIWidget* aParent, const LayoutDeviceIntRect& aRect,
     // state indicates that we already have the standard cursor.
     mUpdateCursor = true;
     SetCursor(Cursor{eCursor_standard});
+  }
+
+  if (GdkIsX11Display()
+#ifdef MOZ_WAYLAND
+    || !StaticPrefs::widget_wayland_native_data_session_AtStartup()
+#endif
+      ) {
+    gtk_drag_dest_set((GtkWidget*)mShell, (GtkDestDefaults)0, nullptr, 0,
+                      (GdkDragAction)0);
+    g_signal_connect(mShell, "drag_motion", G_CALLBACK(drag_motion_event_cb),
+                     nullptr);
+    g_signal_connect(mShell, "drag_leave", G_CALLBACK(drag_leave_event_cb),
+                     nullptr);
+    g_signal_connect(mShell, "drag_drop", G_CALLBACK(drag_drop_event_cb),
+                     nullptr);
+    g_signal_connect(mShell, "drag_data_received",
+                     G_CALLBACK(drag_data_received_event_cb), nullptr);
   }
 
   // attach listeners for events
@@ -7544,8 +7587,9 @@ void nsWindow::InsertEmoji(RefPtr<nsWindow> aToplevelWindow) {
   }
 
   if (IsTopLevelWidget()) {
-    if (nsIWidget* popup =
-            nsXULPopupManager::GetInstance()->GetRollupWidget()) {
+    // Only redirect to our own popup, not to an open popup of another window.
+    nsIWidget* popup = nsXULPopupManager::GetInstance()->GetRollupWidget();
+    if (popup && popup->GetTopLevelWidget() == this) {
       if (nsWindow* window = nsWindow::FromWidget(popup)) {
         LOG("nsWindow::InsertEmoji() - redirect to child popup [%p]", window);
         window->InsertEmoji(this);
@@ -7570,6 +7614,11 @@ void nsWindow::InsertEmoji(RefPtr<nsWindow> aToplevelWindow) {
   if (!entry) {
     entry = moz_container_entry_set(MOZ_CONTAINER(mContainer), gtk_entry_new());
     gtk_widget_show(entry);
+    // Keep aToplevelWindow alive as long as the entry can call the handler.
+    g_object_set_data_full(
+        G_OBJECT(entry), "nsWindow-emoji-target",
+        do_AddRef(aToplevelWindow).take(),
+        [](gpointer data) { static_cast<nsWindow*>(data)->Release(); });
     g_signal_connect(entry, "insert_text",
                      G_CALLBACK(+[](GtkWidget* entry, gchar* text, gint length,
                                     gint* position, gpointer data) {
@@ -7653,4 +7702,156 @@ void nsWindow::SessionRestoreFinished() {
   gFocusRequestWindow->SetFocus(gFocusRequestWindowRaise,
                                 mozilla::dom::CallerType::System);
   gFocusRequestWindow = nullptr;
+}
+
+// If aForce = true we create a new session if there isn't any one.
+static RefPtr<nsDragSessionGtk> GetDragSession(RefPtr<nsWindow> aWindow,
+                                               bool aForce = false) {
+  if (!aWindow || !aWindow->GetGdkWindow()) {
+    LOGDRAG("DataOffer::GetDragSession(): missing mWindow, quit!");
+    return nullptr;
+  }
+  RefPtr<nsDragService> dragService = nsDragService::GetInstance();
+  NS_ENSURE_TRUE(dragService, nullptr);
+  RefPtr<nsDragSessionGtk> dragSession =
+      static_cast<nsDragSessionGtk*>(dragService->GetCurrentSession(aWindow));
+  if (!dragSession && aForce) {
+    LOGDRAG(
+        "DataOffer::GetDragSession(): missing current session, creating a new "
+        "one.");
+    // This may be the start of an external drag session.
+    nsIWidget* widget = aWindow;
+    dragSession =
+        static_cast<nsDragSessionGtk*>(dragService->StartDragSession(widget));
+  }
+  NS_ENSURE_TRUE(dragSession, nullptr);
+  return dragSession;
+}
+
+static LayoutDeviceIntPoint GetWindowDropPosition(nsWindow* aWindow, int aX,
+                                                  int aY) {
+  // Workaround for Bug 1710344
+  // Caused by Gtk issue https://gitlab.gnome.org/GNOME/gtk/-/issues/4437
+  if (aWindow->IsWaylandPopup()) {
+    int tx = 0, ty = 0;
+    gdk_window_get_position(aWindow->GetToplevelGdkWindow(), &tx, &ty);
+    aX += tx;
+    aY += ty;
+  }
+  LOGDRAG("WindowDropPosition [%d, %d]", aX, aY);
+  return aWindow->GdkPointToDevicePixels({aX, aY});
+}
+
+static gboolean drag_motion_event_cb(GtkWidget* aWidget,
+                                     GdkDragContext* aDragContext, gint aX,
+                                     gint aY, guint aTime, gpointer aData) {
+  RefPtr<nsWindow> window = nsWindow::FromGtkWidget(aWidget);
+
+  RefPtr<nsDragSessionGtk> dragSession =
+      GetDragSession(window, /* aForce */ true);
+  NS_ENSURE_TRUE(dragSession, FALSE);
+
+  nsDragSession::AutoEventLoop loop(dragSession);
+
+  // We're getting aX,aY in mShell coordinates space.
+  // mContainer is shifted by CSD decorations so translate the coords
+  // to mContainer space where our content lives.
+  //
+  // TODO: We may use client offset on Wayland but X11 seems to relly
+  // on gdk_window_get_geometry().
+  if (aWidget == window->GetGtkWidget()) {
+    int x, y;
+    gdk_window_get_geometry(window->GetGdkWindow(), &x, &y, nullptr, nullptr);
+    aX -= x;
+    aY -= y;
+  }
+
+  LOGDRAG("mShell::drag_motion_event_cb target nsWindow [%p] point [%d, %d]",
+          window.get(), (int)aX, (int)aY);
+
+  return dragSession->ScheduleMotionEvent(
+      window, aDragContext, GetWindowDropPosition(window, aX, aY), aTime);
+}
+
+static void drag_leave_event_cb(GtkWidget* aWidget,
+                                GdkDragContext* aDragContext, guint aTime,
+                                gpointer aData) {
+  LOGDRAG("mShell::drag_leave");
+  RefPtr<nsWindow> window = nsWindow::FromGtkWidget(aWidget);
+  RefPtr<nsDragSessionGtk> dragSession = GetDragSession(window);
+  if (!dragSession) {
+    LOGDRAG("    Received dragleave after drag had ended.\n");
+    return;
+  }
+
+  nsDragSession::AutoEventLoop loop(dragSession);
+
+  nsWindow* mostRecentDragWindow = dragSession->GetMostRecentDestWindow();
+  if (!mostRecentDragWindow) {
+    // This can happen when the target will not accept a drop.  A GTK drag
+    // source sends the leave message to the destination before the
+    // drag-failed signal on the source widget, but the leave message goes
+    // via the X server, and so doesn't get processed at least until the
+    // event loop runs again.
+    LOGDRAG("    Failed - GetMostRecentDestWindow()!\n");
+    return;
+  }
+
+  if (aWidget != window->GetGtkWidget()) {
+    // When the drag moves between widgets, GTK can send leave signal for
+    // the old widget after the motion or drop signal for the new widget.
+    // We'll send the leave event when the motion or drop event is run.
+    LOGDRAG("    Failed - GtkWidget mismatch!\n");
+    return;
+  }
+
+  LOGDRAG("WindowDragLeaveHandler nsWindow %p\n", (void*)mostRecentDragWindow);
+  dragSession->ScheduleLeaveEvent();
+}
+
+static gboolean drag_drop_event_cb(GtkWidget* aWidget,
+                                   GdkDragContext* aDragContext, gint aX,
+                                   gint aY, guint aTime, gpointer aData) {
+  RefPtr<nsWindow> window = nsWindow::FromGtkWidget(aWidget);
+
+  RefPtr<nsDragSessionGtk> dragSession =
+      GetDragSession(window, /* aForce */ false);
+  NS_ENSURE_TRUE(dragSession, FALSE);
+
+  nsDragSession::AutoEventLoop loop(dragSession);
+
+  // We're getting aX,aY in mShell coordinates space.
+  // mContainer is shifted by CSD decorations so translate the coords
+  // to mContainer space where our content lives.
+  if (aWidget == window->GetGtkWidget()) {
+    int x, y;
+    gdk_window_get_geometry(window->GetGdkWindow(), &x, &y, nullptr, nullptr);
+    aX -= x;
+    aY -= y;
+  }
+
+  LOGDRAG("WindowDragDropHandler nsWindow [%p] point [%d, %d]", window.get(),
+          (int)aX, (int)aY);
+
+  // If drag-drop returns true, we need to terminate D&D by gtk_drag_finish().
+  return dragSession->ScheduleDropEvent(
+      window, aDragContext, GetWindowDropPosition(window, aX, aY), aTime);
+}
+
+static void drag_data_received_event_cb(GtkWidget* aWidget,
+                                        GdkDragContext* aDragContext, gint aX,
+                                        gint aY,
+                                        GtkSelectionData* aSelectionData,
+                                        guint aInfo, guint aTime,
+                                        gpointer aData) {
+  RefPtr<nsDragSessionGtk> dragSession =
+      GetDragSession(nsWindow::FromGtkWidget(aWidget));
+  NS_ENSURE_TRUE_VOID(dragSession);
+
+  LOGDRAG("mShell::drag_data_received_event_cb [%p]",
+          nsWindow::FromGtkWidget(aWidget));
+
+  nsDragSession::AutoEventLoop loop(dragSession);
+  dragSession->DragDataReceived(aWidget, aDragContext, aX, aY, aSelectionData,
+                                aInfo, aTime);
 }

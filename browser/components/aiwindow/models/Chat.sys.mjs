@@ -107,7 +107,8 @@ export async function executeToolByName(
         toolParams,
         conversation,
         mode,
-        engineInstance?.model
+        engineInstance?.model,
+        toolCallId
       );
       if (uiData) {
         conversation.addUIToolToCurrentMessage(toolCallId, uiData);
@@ -370,7 +371,7 @@ Object.assign(Chat, {
         ChromeUtils.addProfilerMarker("SmartWindow", {}, "chat-no-tool-calls");
         // Debug logging: Mark the end of the streaming loop for this turn
         logConversationStream(currentTurn, "STREAM END");
-        if (!openAIEngine.hasCustomEndpoint()) {
+        if (!engineInstance.isCustomEndpoint) {
           // We only run telemetry on our own endpoints
           runLLMaJTelemetry(conversation, engineInstance);
         }

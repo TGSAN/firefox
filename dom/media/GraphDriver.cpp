@@ -18,6 +18,7 @@
 #include "mozilla/dom/AudioContext.h"
 #include "mozilla/dom/AudioDeviceInfo.h"
 #include "mozilla/dom/BaseAudioContextBinding.h"
+#include "mozilla/dom/WorkletThread.h"
 
 #ifdef MOZ_WEBRTC
 #  include "webrtc/MediaEngineWebRTC.h"
@@ -145,17 +146,17 @@ class MediaTrackGraphInitThreadRunnable : public Runnable {
   RefPtr<ThreadedDriver> mDriver;
 };
 
-void ThreadedDriver::Start() {
+void ThreadedDriver::StartThread(uint32_t aStackSize) {
   MOZ_ASSERT(!ThreadRunning());
-  LOG(LogLevel::Debug, ("Starting thread for a SystemClockDriver  {}",
-                        fmt::ptr(mGraphInterface.get())));
   (void)NS_WARN_IF(mThread);
   MOZ_ASSERT(!mThread);  // Ensure we haven't already started it
 
   nsCOMPtr<nsIRunnable> event = new MediaTrackGraphInitThreadRunnable(this);
+  nsIThreadManager::ThreadCreationOptions options = {.stackSize = aStackSize};
   // Note: mThread may be null during event->Run() if we pass to NewNamedThread!
   // See AudioInitTask
-  nsresult rv = NS_NewNamedThread("MediaTrackGrph", getter_AddRefs(mThread));
+  nsresult rv = NS_NewNamedThread("MediaTrackGrph", getter_AddRefs(mThread),
+                                  nullptr, options);
   if (NS_SUCCEEDED(rv)) {
     mThread->Dispatch(event.forget(), NS_DISPATCH_NORMAL);
   }
@@ -182,6 +183,12 @@ SystemClockDriver::SystemClockDriver(GraphInterface* aGraphInterface,
       mInitialTimeStamp(TimeStamp::Now()) {}
 
 SystemClockDriver::~SystemClockDriver() = default;
+
+void SystemClockDriver::Start() {
+  LOG(LogLevel::Debug, ("Starting thread for SystemClockDriver {}",
+                        fmt::ptr(mGraphInterface.get())));
+  StartThread(nsIThreadManager::DEFAULT_STACK_SIZE);
+}
 
 void ThreadedDriver::RunThread() {
   mThreadRunning = true;
@@ -267,6 +274,12 @@ OfflineClockDriver::OfflineClockDriver(GraphInterface* aGraphInterface,
     : ThreadedDriver(aGraphInterface, nullptr, aSampleRate) {}
 
 OfflineClockDriver::~OfflineClockDriver() = default;
+
+void OfflineClockDriver::Start() {
+  LOG(LogLevel::Debug, ("Starting thread for OfflineClockDriver {}",
+                        fmt::ptr(mGraphInterface.get())));
+  StartThread(mozilla::dom::WorkletThread::StackSize());
+}
 
 void OfflineClockDriver::RunThread() {
   nsCOMPtr<nsIThreadInternal> threadInternal = do_QueryInterface(mThread);
@@ -609,9 +622,10 @@ void AudioCallbackDriver::Init(const nsCString& aStreamName) {
           forcedOutputDeviceId ? forcedOutputDeviceId : outputId, &output,
           latencyFrames, DataCallback_s, StateCallback_s, this) == CUBEB_OK) {
     mCubeb = handle;
-    mAudioStream.own(stream);
-    DebugOnly<int> rv =
-        cubeb_stream_set_volume(mAudioStream, CubebUtils::GetVolumeScale());
+    auto streamLocked = mAudioStream.Lock();
+    streamLocked->own(stream);
+    DebugOnly<int> rv = cubeb_stream_set_volume(streamLocked.ref(),
+                                                CubebUtils::GetVolumeScale());
     NS_WARNING_ASSERTION(
         rv == CUBEB_OK,
         "Could not set the audio stream volume in GraphDriver.cpp");
@@ -638,8 +652,11 @@ void AudioCallbackDriver::Init(const nsCString& aStreamName) {
     SetInputProcessingParams(mInputProcessingRequest);
   }
 
-  cubeb_stream_register_device_changed_callback(
-      mAudioStream, AudioCallbackDriver::DeviceChangedCallback_s);
+  {
+    auto streamLocked = mAudioStream.Lock();
+    cubeb_stream_register_device_changed_callback(
+        streamLocked.ref(), AudioCallbackDriver::DeviceChangedCallback_s);
+  }
 
   // No-op if MOZ_DUMP_AUDIO is not defined as an environment variable. This
   // is intended for diagnosing issues, and only works if the content sandbox is
@@ -659,19 +676,24 @@ void AudioCallbackDriver::Init(const nsCString& aStreamName) {
 
 void AudioCallbackDriver::SetCubebStreamName(const nsCString& aStreamName) {
   MOZ_ASSERT(OnCubebOperationThread());
-  MOZ_ASSERT(mAudioStream);
-  cubeb_stream_set_name(mAudioStream, aStreamName.get());
+  auto streamLocked = mAudioStream.Lock();
+  MOZ_ASSERT(streamLocked.ref());
+  cubeb_stream_set_name(streamLocked.ref(), aStreamName.get());
 }
 
 void AudioCallbackDriver::Start() {
   MOZ_ASSERT(!IsStarted());
   MOZ_ASSERT(mAudioStreamState == AudioStreamState::None);
   MOZ_ASSERT_IF(PreviousDriver(), PreviousDriver()->InIteration());
-  mAudioStreamState = AudioStreamState::Pending;
-
-  // Starting an audio driver could take a while. We start a system driver in
-  // the meantime so that the graph is kept running.
-  (void)TryStartingFallbackDriver();
+  MOZ_ASSERT(mFallbackDriverState == FallbackDriverState::None);
+  // Starting an audio driver could take a while. We will start running from a
+  // fallback system driver in the meantime so that the graph is kept running.
+  // mFallback is set up before starting the cubeb stream so that the cubeb
+  // callbacks know that the fallback driver is running and can
+  // EnsureNextIteration() so the fallback driver can hand graph control back to
+  // the cubeb data callback.
+  mFallbackDriverState = FallbackDriverState::Running;
+  RefPtr fallback = CreateFallbackSystemClockDriver();
 
   if (mPreviousDriver) {
     if (AudioCallbackDriver* previousAudioCallback =
@@ -694,6 +716,16 @@ void AudioCallbackDriver::Start() {
 
   LOG(LogLevel::Debug, ("Starting new audio driver off main thread, "
                         "to ensure it runs after previous shutdown."));
+  QueueInitOp();
+  // Hand over control of the graph to the fallback driver after init is queued
+  // so that future cubeb operations on mAudioStream will be in order.
+  fallback->Start();
+}
+
+void AudioCallbackDriver::QueueInitOp() {
+  MOZ_ASSERT(mAudioStreamState == AudioStreamState::None);
+  mAudioStreamState = AudioStreamState::Pending;
+
   MOZ_ALWAYS_SUCCEEDS(mCubebOperationThread->Dispatch(
       NS_NewRunnableFunction("AudioCallbackDriver Init()",
                              [self = RefPtr{this}, streamName = mStreamName] {
@@ -708,7 +740,8 @@ bool AudioCallbackDriver::StartStream() {
   // can result in a callback (that may read mAudioStreamState) before
   // mAudioStreamState would otherwise be set.
   mAudioStreamState = AudioStreamState::Starting;
-  if (cubeb_stream_start(mAudioStream) != CUBEB_OK) {
+  auto streamLocked = mAudioStream.Lock();
+  if (cubeb_stream_start(streamLocked.ref()) != CUBEB_OK) {
     NS_WARNING("Could not start cubeb stream for MTG.");
     return false;
   }
@@ -721,8 +754,9 @@ void AudioCallbackDriver::Stop() {
                         fmt::ptr(Graph()), fmt::ptr(this)));
   TRACE("AudioCallbackDriver::Stop");
   MOZ_ASSERT(OnCubebOperationThread());
-  cubeb_stream_register_device_changed_callback(mAudioStream, nullptr);
-  if (cubeb_stream_stop(mAudioStream) != CUBEB_OK) {
+  auto streamLocked = mAudioStream.Lock();
+  cubeb_stream_register_device_changed_callback(streamLocked.ref(), nullptr);
+  if (cubeb_stream_stop(streamLocked.ref()) != CUBEB_OK) {
     NS_WARNING("Could not stop cubeb stream for MTG.");
   } else {
     mAudioStreamState = AudioStreamState::None;
@@ -893,6 +927,15 @@ long AudioCallbackDriver::DataCallback(const AudioDataValue* aInputBuffer,
   uint32_t prefilledFrameCount = mScratchBuffer.Empty(mBuffer);
 
   if (mFirstCallbackIteration && !mTargetIterationTimeStamp.IsNull()) {
+    // Determine how much would ideally be rendered in this iteration by
+    // comparing the time this iteration started with the target start time of
+    // the previous iteration.
+    //
+    // FallbackDriverStopped() will not set mTargetIterationTimeStamp in the
+    // future, so mTargetIterationTimeStamp is usually before
+    // iterationStartTimeStamp.  This is not guaranteed however as
+    // iterationStartTimeStamp may have been recorded before the fallback driver
+    // started its iteration at mTargetIterationTimeStamp.
     MediaTime renderingTime =
         MediaTrackGraphImpl::RoundUpToEndOfAudioBlock(SecondsToMediaTime(
             (iterationStartTimeStamp - mTargetIterationTimeStamp).ToSeconds()));
@@ -903,7 +946,8 @@ long AudioCallbackDriver::DataCallback(const AudioDataValue* aInputBuffer,
       // rendering time.  Synchronize the rendering times of graph frames
       // under the audio callback with the rendering times under the previous
       // driver by padding the start of the provided buffer with silence.
-      prefilledFrameCount = AssertedCast<uint32_t>(aFrames - renderingTime);
+      prefilledFrameCount = AssertedCast<uint32_t>(
+          aFrames - std::max<MediaTime>(0, renderingTime));
       mBuffer.WriteSilence(prefilledFrameCount);
     }
   }
@@ -1073,7 +1117,7 @@ void AudioCallbackDriver::StateCallback(cubeb_state aState) {
 #endif
           mGraphInterface->NotifyInputStopped();
         }
-        FallbackToSystemClockDriver();
+        CreateFallbackSystemClockDriver()->Start();
       }
     }
   }
@@ -1142,7 +1186,8 @@ void AudioCallbackDriver::PanOutputIfNeeded(bool aMicrophoneActive) {
   // For macbook pro before 2016 model (change of chassis), hard pan the audio
   // to the right if the speakers are in use to avoid feedback.
   if (model == MacBookPro && major <= 12) {
-    if (cubeb_stream_get_current_device(mAudioStream, &out) == CUBEB_OK) {
+    auto streamLocked = mAudioStream.Lock();
+    if (cubeb_stream_get_current_device(streamLocked.ref(), &out) == CUBEB_OK) {
       MOZ_ASSERT(out);
       // Check if we are currently outputing sound on external speakers.
       if (out->output_name && !strcmp(out->output_name, "ispk")) {
@@ -1154,7 +1199,7 @@ void AudioCallbackDriver::PanOutputIfNeeded(bool aMicrophoneActive) {
         LOG(LogLevel::Debug, ("Using an external output device"));
         mNeedsPanning = false;
       }
-      cubeb_stream_device_destroy(mAudioStream, out);
+      cubeb_stream_device_destroy(streamLocked.ref(), out);
     }
   }
 #endif
@@ -1226,8 +1271,12 @@ void AudioCallbackDriver::EnsureNextIteration() {
 
 TimeDuration AudioCallbackDriver::AudioOutputLatency() {
   TRACE("AudioCallbackDriver::AudioOutputLatency");
+  // Called from the main thread, unlike virtually everything else touching
+  // mAudioStream, hence the lock: latency can change over the life of the
+  // stream, so it must be queried live rather than cached at Init() time.
   uint32_t latencyFrames;
-  int rv = cubeb_stream_get_latency(mAudioStream, &latencyFrames);
+  auto streamLocked = mAudioStream.Lock();
+  int rv = cubeb_stream_get_latency(streamLocked.ref(), &latencyFrames);
   if (rv || mSampleRate == 0) {
     return TimeDuration::FromSeconds(0.0);
   }
@@ -1253,7 +1302,7 @@ AudioCallbackDriver::TryStartingFallbackDriver() {
   switch (oldState) {
     case FallbackDriverState::None:
       // None -> Running: we can start the fallback.
-      FallbackToSystemClockDriver();
+      CreateFallbackSystemClockDriver()->Start();
       return true;
     case FallbackDriverState::Stopped:
       // Stopped -> Running: Invalid edge, the graph has told us to stop.
@@ -1267,7 +1316,8 @@ AudioCallbackDriver::TryStartingFallbackDriver() {
   MOZ_CRASH("Unexpected fallback state");
 }
 
-void AudioCallbackDriver::FallbackToSystemClockDriver() {
+RefPtr<AudioCallbackDriver::FallbackWrapper>
+AudioCallbackDriver::CreateFallbackSystemClockDriver() {
   MOZ_ASSERT(mFallbackDriverState == FallbackDriverState::Running);
   DebugOnly<AudioStreamState> audioStreamState =
       static_cast<AudioStreamState>(mAudioStreamState);
@@ -1295,7 +1345,7 @@ void AudioCallbackDriver::FallbackToSystemClockDriver() {
     MOZ_RELEASE_ASSERT(!driver.ref());
     driver.ref() = fallback;
   }
-  fallback->Start();
+  return fallback;
 }
 
 void AudioCallbackDriver::FallbackDriverStopped(GraphTime aStateComputedTime,
@@ -1361,7 +1411,7 @@ void AudioCallbackDriver::MaybeStartAudioStream() {
                TimeDuration::FromMilliseconds(
                    StaticPrefs::media_audio_device_retry_ms()));
   mNextReInitAttempt = now + mNextReInitBackoffStep;
-  Start();
+  QueueInitOp();
 }
 
 const AudioInputProcessingParamsRequest&
@@ -1393,6 +1443,7 @@ void AudioCallbackDriver::SetInputProcessingParams(
   const auto requested = aRequest.mParams;
   auto params = aRequest.mParams;
   const auto generation = aRequest.mGeneration;
+  auto streamLocked = mAudioStream.Lock();
   auto result = ([&]() -> Maybe<Result<cubeb_input_processing_params, int>> {
     // This function decides how to handle the request.
     // Returning Nothing() does nothing, because either
@@ -1401,7 +1452,7 @@ void AudioCallbackDriver::SetInputProcessingParams(
     // Returning Some() result will forward that result to
     // AudioDataListener::OnInputProcessingParamsResult on the callback
     // thread.
-    if (!mAudioStream) {
+    if (!streamLocked.ref()) {
       // No Init yet.
       LOG(LogLevel::Debug, ("AudioCallbackDriver {}, has no cubeb stream to "
                             "set processing params on!",
@@ -1437,7 +1488,7 @@ void AudioCallbackDriver::SetInputProcessingParams(
       return Some(params);
     }
     mConfiguredInputProcessingParams = params;
-    r = cubeb_stream_set_input_processing_params(mAudioStream, params);
+    r = cubeb_stream_set_input_processing_params(streamLocked.ref(), params);
     if (r == CUBEB_OK) {
       LOG(LogLevel::Info,
           ("AudioCallbackDriver {}, input processing params set to {}",

@@ -1332,6 +1332,27 @@ static nsresult CheckAllowLoadByTriggeringRemoteType(nsIChannel* aChannel) {
 
   nsCOMPtr<nsILoadInfo> loadInfo = aChannel->LoadInfo();
 
+  nsAutoCString triggeringRemoteType;
+  nsresult rv = loadInfo->GetTriggeringRemoteType(triggeringRemoteType);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  // Before getting to document-load content policy checks, validate the
+  // principal to inherit against the triggering remote type.
+  if (!loadInfo->IsPrincipalToInheritTrusted() &&
+      !ValidatePrincipalCouldPotentiallyBeLoadedBy(
+          loadInfo->PrincipalToInherit(), triggeringRemoteType,
+          {ValidatePrincipalOptions::AllowNullPtr,
+           ValidatePrincipalOptions::AllowNotLoadedOrigin})) {
+    if (MOZ_LOG_TEST(sUELLog, LogLevel::Warning)) {
+      nsAutoCString origin;
+      loadInfo->PrincipalToInherit()->GetOrigin(origin);
+      MOZ_LOG(sUELLog, LogLevel::Warning,
+              ("Unexpected PrincipalToInherit %s for remote %s", origin.get(),
+               triggeringRemoteType.get()));
+    }
+    return NS_ERROR_CONTENT_BLOCKED;
+  }
+
   // For now, only restrict loads for documents. We currently have no
   // interesting subresource checks for protocols which are are not fully
   // handled within the content process.
@@ -1345,10 +1366,6 @@ static nsresult CheckAllowLoadByTriggeringRemoteType(nsIChannel* aChannel) {
   MOZ_DIAGNOSTIC_ASSERT(NS_IsMainThread(),
                         "Unexpected off-the-main-thread call to "
                         "CheckAllowLoadByTriggeringRemoteType");
-
-  nsAutoCString triggeringRemoteType;
-  nsresult rv = loadInfo->GetTriggeringRemoteType(triggeringRemoteType);
-  NS_ENSURE_SUCCESS(rv, rv);
 
   // For now, only restrict loads coming from web remote types. In the future we
   // may want to expand this a bit.
@@ -1374,7 +1391,7 @@ static nsresult CheckAllowLoadByTriggeringRemoteType(nsIChannel* aChannel) {
     NS_ENSURE_SUCCESS(rv, rv);
 
     if (!(aboutModuleFlags & nsIAboutModule::MAKE_LINKABLE) &&
-        !(aboutModuleFlags & nsIAboutModule::URI_CAN_LOAD_IN_CHILD) &&
+        !(aboutModuleFlags & nsIAboutModule::URI_IS_ERROR_PAGE) &&
         !(aboutModuleFlags & nsIAboutModule::URI_MUST_LOAD_IN_CHILD)) {
       NS_WARNING(nsPrintfCString("Blocking load of about URI (%s) which cannot "
                                  "be linked to in web content process",
@@ -1762,16 +1779,18 @@ nsresult nsContentSecurityManager::CheckForIncoherentResultPrincipal(
     return NS_OK;
   }
 
-  nsCOMPtr<nsIPrincipal> resultOrPrecursor;
+  nsCOMPtr<nsIPrincipal> result;
   nsresult rv = nsScriptSecurityManager::GetScriptSecurityManager()
                     ->GetChannelResultPrincipalIfNotSandboxed(
-                        aChannel, getter_AddRefs(resultOrPrecursor));
+                        aChannel, getter_AddRefs(result));
   NS_ENSURE_SUCCESS(rv, rv);
-  NS_ENSURE_STATE(resultOrPrecursor);
+  NS_ENSURE_STATE(result);
 
-  if (nsCOMPtr<nsIPrincipal> precursor =
-          resultOrPrecursor->GetPrecursorPrincipal()) {
+  nsCOMPtr<nsIPrincipal> resultOrPrecursor;
+  if (nsCOMPtr<nsIPrincipal> precursor = result->GetPrecursorPrincipal()) {
     resultOrPrecursor = precursor;
+  } else {
+    resultOrPrecursor = result;
   }
 
   if (!resultOrPrecursor->GetIsContentPrincipal()) {
@@ -1789,6 +1808,35 @@ nsresult nsContentSecurityManager::CheckForIncoherentResultPrincipal(
   nsCOMPtr<nsIURI> channelURI;
   aChannel->GetURI(getter_AddRefs(channelURI));
   NS_ENSURE_STATE(channelURI);
+
+  if (channelURI->SchemeIs("data") && !result->GetIsNullPrincipal()) {
+    // Carve out for `ExtensionPolicyService::GetGeneratedBackgroundPageUrl`:
+    if (!BasePrincipal::Cast(result)->AddonPolicy()) {
+      MOZ_ASSERT_UNREACHABLE("data URI with a non-null principal");
+      return NS_ERROR_CONTENT_BLOCKED;
+    }
+
+    nsAutoCString triggeringRemoteType;
+    rv = loadInfo->GetTriggeringRemoteType(triggeringRemoteType);
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    if (triggeringRemoteType != NOT_REMOTE_TYPE &&
+        triggeringRemoteType != EXTENSION_REMOTE_TYPE) {
+      MOZ_ASSERT_UNREACHABLE(
+          "Generated addon background page in incorrect process");
+      return NS_ERROR_CONTENT_BLOCKED;
+    }
+  }
+
+  if (NS_IsAboutSrcdoc(channelURI)) {
+    nsIPrincipal* loadingPrincipal = loadInfo->GetLoadingPrincipal();
+    if (!loadingPrincipal || !loadingPrincipal->Subsumes(result)) {
+      // This is fine for sandboxed srcdoc because result is unsandboxed.
+      MOZ_ASSERT_UNREACHABLE(
+          "about:srcdoc result principal not subsumed by embedder");
+      return NS_ERROR_CONTENT_BLOCKED;
+    }
+  }
 
   nsCOMPtr<nsIPrincipal> channelUriPrincipal =
       BasePrincipal::CreateContentPrincipal(channelURI, {});

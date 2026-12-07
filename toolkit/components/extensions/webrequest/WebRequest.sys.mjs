@@ -229,6 +229,10 @@ const checkRestrictedHeaderValue = (value, opts = {}) => {
   if (WebExtensionPolicy.isRestrictedURI(uri)) {
     throw new Error(`Unable to set host header to restricted url.`);
   }
+
+  if (policy?.checkGuarded(uri)) {
+    throw new Error(`Unable to set host header to guarded url.`);
+  }
 };
 
 class RequestHeaderChanger extends HeaderChanger {
@@ -430,6 +434,7 @@ var ChannelEventSink = {
       HttpObserverManager.onChannelReplaced(oldChannel, newChannel);
     } catch (e) {
       // we don't wanna throw: it would abort the redirection
+      Cu.reportError(e);
     }
   },
 
@@ -918,17 +923,7 @@ HttpObserverManager = {
         data.urgentSend = data.urgentSend && opts.blocking;
 
         if (registerFilter && opts.blocking && opts.policy) {
-          data.registerTraceableChannel = (policy, remoteTab) => {
-            // `channel` is a ChannelWrapper, which contains the actual
-            // underlying nsIChannel in `channel.channel`.  For startup events
-            // that are held until the extension background page is started,
-            // it is possible that the underlying channel can be closed and
-            // cleaned up between the time the event occurred and the time
-            // we reach this code.
-            if (channel.channel) {
-              channel.registerTraceableChannel(policy, remoteTab);
-            }
-          };
+          channel.registerTraceableChannel(opts.policy);
         }
 
         if (opts.requestHeaders) {

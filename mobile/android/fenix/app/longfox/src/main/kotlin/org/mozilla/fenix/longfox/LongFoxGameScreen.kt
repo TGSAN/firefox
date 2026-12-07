@@ -7,8 +7,6 @@
 package org.mozilla.fenix.longfox
 
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +18,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
@@ -53,6 +54,11 @@ import org.mozilla.fenix.longfox.GameState.Companion.GAME_INTERVAL_TIME_MS
 import org.mozilla.fenix.longfox.GameState.Companion.MAX_JUST_EATEN_COUNTDOWN
 import org.mozilla.fenix.longfox.GameState.Companion.MAX_SCORE_CELEBRATION_COUNTDOWN
 import org.mozilla.fenix.longfox.GleanMetrics.Longfox
+
+// Minimum drag distance (in dp) for a gesture to count as a swipe rather than a tap. Kept well
+// above the platform touch slop so ordinary taps with a little finger movement are not misread as
+// swipes (and therefore dropped) - see bug 2040618.
+private const val MIN_SWIPE_DISTANCE_DP = 16
 
 /**
  * The main composable container for the game.
@@ -143,23 +149,24 @@ fun LongFoxGameScreen() {
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    val touchSlop = viewConfiguration.touchSlop
+                    val minSwipeDistance = MIN_SWIPE_DISTANCE_DP.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown()
                         var totalDrag = Offset.Zero
                         var lifted = false
                         while (!lifted) {
                             val event = awaitPointerEvent()
-                            event.changes.forEach { change ->
-                                totalDrag += change.positionChange()
-                                if (!change.pressed) lifted = true
-                                change.consume()
-                            }
+                            // Only track the pointer that started the gesture, so a second finger
+                            // can't inflate the drag distance and turn a tap into a swipe.
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: continue
+                            totalDrag += change.positionChange()
+                            if (!change.pressed) lifted = true
+                            change.consume()
                         }
-                        if (totalDrag.getDistance() < touchSlop) {
+                        if (totalDrag.getDistance() < minSwipeDistance) {
                             onTap(down.position)
                         } else {
-                            onSwipe(totalDrag.x, totalDrag.y, touchSlop)
+                            onSwipe(totalDrag.x, totalDrag.y, minSwipeDistance)
                         }
                     }
                 },
@@ -194,15 +201,13 @@ fun LongFoxGameScreen() {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val onBackPressedDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
-            Image(
-                painter = painterResource(id = R.drawable.outline_arrow_back_24),
-                modifier = Modifier
-                    .padding(top = 12.dp, bottom = 12.dp, end = 12.dp)
-                    .clickable {
-                        onBackPressedDispatcher?.onBackPressed()
-                    },
-                contentDescription = stringResource(R.string.back)
-            )
+            IconButton(onClick = { onBackPressedDispatcher?.onBackPressed() }) {
+                Icon(
+                    painter = painterResource(id = R.drawable.outline_arrow_back_24),
+                    contentDescription = stringResource(R.string.back),
+                    tint = Color.White
+                )
+            }
             if (gameState.score > 0) {
                 ScoreContainer(gameState.score)
             }

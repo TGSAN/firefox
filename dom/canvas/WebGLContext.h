@@ -5,6 +5,7 @@
 #ifndef WEBGLCONTEXT_H_
 #define WEBGLCONTEXT_H_
 
+#include <array>
 #include <bitset>
 #include <memory>
 
@@ -1243,7 +1244,7 @@ class WebGLContext : public VRefCounted, public SupportsWeakPtr {
   GLuint mStencilValueMaskBack = 0;
   GLuint mStencilWriteMaskFront = 0;
   GLuint mStencilWriteMaskBack = 0;
-  uint8_t mColorWriteMask0 = 0xf;  // bitmask
+  std::array<uint8_t, webgl::kMaxDrawBuffers> mColorWriteMasks;  // bitmasks
   mutable uint8_t mDriverColorMask0 = 0xf;
   bool mDepthWriteMask = true;
   GLfloat mColorClearValue[4] = {0, 0, 0, 0};
@@ -1457,7 +1458,7 @@ bool Intersect(int32_t srcSize, int32_t read0, int32_t readSize,
                int32_t* out_intRead0, int32_t* out_intWrite0,
                int32_t* out_intSize);
 
-uint64_t AvailGroups(uint64_t totalAvailItems, uint64_t firstItemOffset,
+uint64_t AvailGroups(uint64_t totalAvailItemBytes, uint64_t firstItemOffset,
                      uint32_t groupSize, uint32_t groupStride);
 
 ////

@@ -161,7 +161,7 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
                 state
                     .base
                     .texture_memory_actions
-                    .register_init_action(action),
+                    .register_init_action(action, None),
             );
         }
 
@@ -306,6 +306,7 @@ where
         state.base.raw_encoder,
         query_index,
         pending_query_resets,
+        state.base.query_set_writes,
     )?;
     Ok(())
 }

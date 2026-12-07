@@ -311,6 +311,24 @@ features:
     defaults:
       - channel: developer
         value:
+          enabled: false
+      - channel: nightly
+        value:
+          enabled: false
+      - channel: beta
+        value:
+          enabled: false
+
+  import-bookmarks:
+    description: A feature that lets users import bookmarks from another browser.
+    variables:
+      enabled:
+        type: Boolean
+        description: If true, the import bookmarks feature will be enabled.
+        default: false
+    defaults:
+      - channel: developer
+        value:
           enabled: true
       - channel: nightly
         value:
@@ -1018,6 +1036,14 @@ features:
           Whether or not to turn on local network / device access blocking
         type: Boolean
         default: false
+      block-insecure-contexts:
+        description: >
+          Whether or not LNA requests coming from insecure contexts should be
+          blocked outright, without prompting the user for permission
+        type: Option<Boolean>
+        gecko-pref:
+          pref: "network.lna.block_insecure_contexts"
+          branch: "default"
 
   isolated-content-processes:
     description: Feature that controls content process isolation.
@@ -1101,11 +1127,23 @@ features:
       allowed-regions:
         description: Country codes whose users are eligible for IP Protection.
         type: List<String>
-        default: ["US", "CA", "DE", "FR", "GB"]
+        default: [ "AU", "AT", "BE", "BG", "CA", "CL", "CO", "DK", "FI", "FR", "DE", "IE", "IT", "JP", "MY", "MX",
+                   "NL", "NZ", "NO", "PL", "PT", "SG", "ZA", "ES", "SE", "CH", "TH", "GB", "US" ]
       promo-deadline:
         description: The final date for the promotion to end. This needs to be an ISO 8601 formatted date (i.e. YYYY-MM-DD).
         type: String
         default: "2026-08-31"
+    defaults:
+      - channel: developer
+        value:
+          enabled: true
+          allowed-regions: ["XX"]
+      - channel: nightly
+        value:
+          enabled: true
+      - channel: beta
+        value:
+          enabled: true
 
   native-share-sheet:
     description: Feature to enable the Native Share Sheet for users on Firefox on Android.
@@ -1231,7 +1269,7 @@ features:
           enabled: true
       - channel: nightly
         value:
-          enabled: false
+          enabled: true
 
   voice-search-in-display-mode:
     description: Controls whether the voice search entry point is shown in the display-mode browser toolbar.

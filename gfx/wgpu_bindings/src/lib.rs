@@ -285,8 +285,7 @@ enum Message<'a> {
     CreateSwapChain {
         device_id: id::DeviceId,
         queue_id: id::QueueId,
-        width: i32,
-        height: i32,
+        desc: wgt::TextureDescriptor<(), Cow<'a, [wgt::TextureFormat]>>,
         format: SurfaceFormat,
         buffer_ids: [id::BufferId; MAX_SWAPCHAIN_BUFFER_COUNT],
         remote_texture_owner_id: RemoteTextureOwnerId,
@@ -482,5 +481,5 @@ impl<'a> TexelCopyBufferLayout<'a> {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SwapChainId(pub u64);

@@ -21,8 +21,8 @@
  */
 
 /**
- * pdfjsVersion = 6.0.332
- * pdfjsBuild = 2466a76ba
+ * pdfjsVersion = 6.0.346
+ * pdfjsBuild = e75a7cfd6
  */
 
 ;// ./web/ui_utils.js
@@ -548,6 +548,10 @@ const defaultOptions = {
     value: true,
     kind: OptionKind.BROWSER
   },
+  supportsDownloading: {
+    value: true,
+    kind: OptionKind.BROWSER
+  },
   supportsIntegratedFind: {
     value: false,
     kind: OptionKind.BROWSER
@@ -981,7 +985,7 @@ const {
 } = globalThis.pdfjsLib;
 
 ;// ./web/internal_evt.js
-const INTERNAL_EVT = "54dbd631-958c-4a33-bbab-3f812f99da6f";
+const INTERNAL_EVT = "ba480cbc-beb0-4b9d-9c8e-d0795f27ee33";
 const internalOpt = Object.freeze({
   internal: INTERNAL_EVT
 });
@@ -4837,7 +4841,7 @@ class PDFAttachmentViewer extends BaseTreeViewer {
     const openAttachment = async () => {
       const content = attachmentId ? await this.linkService.getAttachmentContent(attachmentId) : fallbackContent;
       if (content) {
-        this.downloadManager.openOrDownloadData(content, filename);
+        this.downloadManager?.openOrDownloadData(content, filename);
       }
     };
     element.onclick = () => {
@@ -7139,7 +7143,7 @@ class PDFOutlineViewer extends BaseTreeViewer {
       const openAttachment = async () => {
         const content = await linkService.getAttachmentContent(attachmentId);
         if (content) {
-          this.downloadManager.openOrDownloadData(content, attachment.filename);
+          this.downloadManager?.openOrDownloadData(content, attachment.filename);
         }
       };
       element.onclick = () => {
@@ -10689,6 +10693,9 @@ class AnnotationLayerBuilder {
     this.#eventAC?.abort();
     this.#eventAC = null;
   }
+  refreshCanvases() {
+    this.annotationLayer?.refreshCanvases();
+  }
   hide() {
     if (!this.div) {
       return;
@@ -11373,6 +11380,7 @@ class PDFPageDetailView extends BasePDFPageView {
       this.canvas?.remove();
       this.canvas = prevCanvas;
     }, () => {
+      this.pageView._refreshAnnotationLayer();
       this.dispatchPageRendered(false, true);
     });
     div.setAttribute("data-loaded", true);
@@ -12464,6 +12472,11 @@ class PDFPageView extends BasePDFPageView {
       this.#injectLinkAnnotations(textLayerPromise, annotationLayer, textLayer);
     }
   }
+  _refreshAnnotationLayer() {
+    if (this._annotationCanvasMap?.size) {
+      this.annotationLayer?.refreshCanvases();
+    }
+  }
   async #renderAnnotationEditorLayer() {
     let error = null;
     try {
@@ -13158,7 +13171,7 @@ class PDFViewer {
   #savedPageViews = null;
   #deletedPageNumbers = null;
   constructor(options) {
-    const viewerVersion = "6.0.332";
+    const viewerVersion = "6.0.346";
     if (version !== viewerVersion) {
       throw new Error(`The API version "${version}" does not match the Viewer version "${viewerVersion}".`);
     }
@@ -17009,7 +17022,14 @@ const PDFViewerApplication = {
       externalLinkRel: AppOptions.get("externalLinkRel"),
       ignoreDestinationZoom: AppOptions.get("ignoreDestinationZoom")
     });
-    const downloadManager = this.downloadManager = new DownloadManager();
+    const supportsDownloading = AppOptions.get("supportsDownloading");
+    const downloadManager = this.downloadManager = supportsDownloading ? new DownloadManager() : null;
+    if (appConfig.secondaryToolbar?.downloadButton) {
+      appConfig.secondaryToolbar.downloadButton.hidden = !supportsDownloading;
+    }
+    if (appConfig.toolbar?.download) {
+      appConfig.toolbar.download.hidden = !supportsDownloading;
+    }
     const findController = this.findController = new PDFFindController({
       linkService,
       eventBus,
@@ -17484,6 +17504,9 @@ const PDFViewerApplication = {
     });
   },
   async download() {
+    if (!this.downloadManager) {
+      return;
+    }
     let data;
     try {
       data = await (this.pdfDocument ? this.pdfDocument.getData() : this.pdfLoadingTask.getData());
@@ -17491,6 +17514,9 @@ const PDFViewerApplication = {
     this.downloadManager.download(data, this._downloadUrl, this._docFilename);
   },
   async save() {
+    if (!this.downloadManager) {
+      return;
+    }
     if (this._saveInProgress) {
       return;
     }
@@ -17518,6 +17544,9 @@ const PDFViewerApplication = {
     }
   },
   async downloadOrSave() {
+    if (!this.downloadManager) {
+      return;
+    }
     const {
       classList
     } = this.appConfig.appContainer;
@@ -18230,6 +18259,9 @@ const PDFViewerApplication = {
   async onSavePages({
     data: extractParams
   }) {
+    if (!this.downloadManager) {
+      return;
+    }
     if (!this.pdfDocument) {
       return;
     }

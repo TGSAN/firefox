@@ -275,30 +275,35 @@ static sk_sp<SkImage> GetSkImageForSurface(SourceSurface* aSurface,
     return nullptr;
   }
 
-  // Wrapper surfaces (e.g. SourceSurfaceOffset) can hand back the inner
-  // SourceSurfaceSkia here; route it through GetImage so copy-on-write
-  // snapshots are detached/locked rather than borrowing a raw pixel pointer
-  // that can outlive the originating SkSurface.
-  if (dataSurface->GetType() == SurfaceType::SKIA) {
-    return static_cast<SourceSurfaceSkia*>(dataSurface.get())->GetImage(aLock);
-  }
-
   DataSourceSurface::MappedSurface map;
   void (*releaseProc)(const void*, void*);
-  if (dataSurface->GetType() == SurfaceType::DATA_SHARED_WRAPPER) {
-    // Technically all surfaces should be mapped and unmapped explicitly but it
-    // appears SourceSurfaceSkia and DataSourceSurfaceWrapper have issues with
-    // this. For now, we just map SourceSurfaceSharedDataWrapper to ensure we
-    // don't unmap the data during the transaction (for blob images).
-    if (!dataSurface->Map(DataSourceSurface::MapType::READ, &map)) {
-      gfxWarning() << "Failed mapping DataSourceSurface for Skia image";
-      return nullptr;
-    }
-    releaseProc = ReleaseTemporaryMappedSurface;
-  } else {
-    map.mData = dataSurface->GetData();
-    map.mStride = dataSurface->Stride();
-    releaseProc = ReleaseTemporarySurface;
+  switch (dataSurface->GetType()) {
+    case SurfaceType::SKIA:
+      // Wrapper surfaces (e.g. SourceSurfaceOffset) can hand back the inner
+      // SourceSurfaceSkia here; route it through GetImage so copy-on-write
+      // snapshots are detached/locked rather than borrowing a raw pixel pointer
+      // that can outlive the originating SkSurface.
+      return static_cast<SourceSurfaceSkia*>(dataSurface.get())
+          ->GetImage(aLock);
+    case SurfaceType::DATA_SHARED_WRAPPER:
+    case SurfaceType::DATA_SHARED:
+    case SurfaceType::DATA_RECYCLING_SHARED:
+      // Technically all surfaces should be mapped and unmapped explicitly but
+      // it appears SourceSurfaceSkia and DataSourceSurfaceWrapper have issues
+      // with this. For now, we just map SourceSurfaceSharedDataWrapper to
+      // ensure we don't unmap the data during the transaction (for blob
+      // images).
+      if (!dataSurface->Map(DataSourceSurface::MapType::READ, &map)) {
+        gfxWarning() << "Failed mapping DataSourceSurface for Skia image";
+        return nullptr;
+      }
+      releaseProc = ReleaseTemporaryMappedSurface;
+      break;
+    default:
+      map.mData = dataSurface->GetData();
+      map.mStride = dataSurface->Stride();
+      releaseProc = ReleaseTemporarySurface;
+      break;
   }
 
   if (!map.mData || map.mStride <= 0) {
@@ -1275,7 +1280,6 @@ static bool CanDrawFont(ScaledFont* aFont) {
     case FontType::FREETYPE:
     case FontType::FONTCONFIG:
     case FontType::MAC:
-    case FontType::GDI:
     case FontType::DWRITE:
       return true;
     default:
@@ -1893,16 +1897,16 @@ bool DrawTargetSkia::Init(const IntSize& aSize, SurfaceFormat aFormat) {
   }
   const SkSurfaceProps& props = GetSkSurfaceProps();
 
+  size_t bufSize = BufferSizeFromStrideAndHeight(stride.value(), info.height());
+  if (!bufSize) {
+    return false;
+  }
+
   if (aFormat == SurfaceFormat::A8) {
     // Skia does not fully allocate the last row according to stride.
     // Since some of our algorithms (i.e. blur) depend on this, we must allocate
     // the bitmap pixels manually.
-    CheckedInt<size_t> size = stride.value();
-    size *= info.height();
-    if (!size.isValid()) {
-      return false;
-    }
-    void* buf = sk_malloc_flags(size.value(), SK_MALLOC_ZERO_INITIALIZE);
+    void* buf = sk_malloc_flags(bufSize, SK_MALLOC_ZERO_INITIALIZE);
     if (!buf) {
       return false;
     }
@@ -2083,11 +2087,18 @@ void DrawTargetSkia::PushClipRect(const Rect& aRect) {
 }
 
 void DrawTargetSkia::PopClip() {
+  if (!mPushedLayers.empty() &&
+      mCanvas->getSaveCount() <= mPushedLayers.back().mSaveCount) {
+    return;
+  }
   mCanvas->restore();
   SetTransform(GetTransform());
 }
 
 bool DrawTargetSkia::RemoveAllClips() {
+  if (!mPushedLayers.empty()) {
+    return false;
+  }
   mCanvas->restoreToCount(1);
   SetTransform(GetTransform());
   return true;
@@ -2178,6 +2189,7 @@ void DrawTargetSkia::PushLayerWithBlend(bool aOpaque, Float aOpacity,
           (aCopyBackground ? SkCanvas::kInitWithPrevious_SaveLayerFlag : 0));
 
   mCanvas->saveLayer(saveRec);
+  mPushedLayers.back().mSaveCount = mCanvas->getSaveCount();
 
   SetPermitSubpixelAA(aOpaque);
 
@@ -2193,6 +2205,11 @@ void DrawTargetSkia::PopLayer() {
   MarkChanged();
 
   const PushedLayer& layer = mPushedLayers.back();
+
+  // Remove any unbalanced saves before the layer restore.
+  if (mCanvas->getSaveCount() > layer.mSaveCount) {
+    mCanvas->restoreToCount(layer.mSaveCount);
+  }
 
   mCanvas->restore();
 

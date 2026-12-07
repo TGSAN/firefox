@@ -190,10 +190,13 @@ var gBrowserInit = {
       let extraOptions = window.arguments[1];
       if (extraOptions.hasKey("taskbartab")) {
         let taskbarTabId = extraOptions.getPropertyAsAString("taskbartab");
-        window.document.documentElement.setAttribute(
-          "windowclass",
-          "org.mozilla.firefox.webapp-" + taskbarTabId
-        );
+        let taskbarTabClass = extraOptions.get("taskbartabclass");
+        if (taskbarTabClass) {
+          window.document.documentElement.setAttribute(
+            "windowclass",
+            taskbarTabClass
+          );
+        }
         window.document.documentElement.setAttribute(
           "taskbartab",
           taskbarTabId
@@ -205,6 +208,9 @@ var gBrowserInit = {
       }
       if (extraOptions.hasKey("aiwindow-immersive-view")) {
         document.documentElement.setAttribute("aiwindow-immersive-view", true);
+      }
+      if (extraOptions.hasKey("aiwindow-new-window")) {
+        document.documentElement.setAttribute("aiwindow-new-window", true);
       }
     }
 
@@ -437,6 +443,7 @@ var gBrowserInit = {
 
     if (!PrivateBrowsingUtils.enabled) {
       document.getElementById("Tools:PrivateBrowsing").hidden = true;
+      document.getElementById("menu_newPrivateWindow").hidden = true;
       // Setting disabled doesn't disable the shortcut, so we just remove
       // the keybinding.
       document.getElementById("key_privatebrowsing").remove();
@@ -642,6 +649,22 @@ var gBrowserInit = {
     window.addEventListener("mousemove", MousePosTracker);
     window.addEventListener("mouseout", MousePosTracker);
     window.addEventListener("dragover", MousePosTracker);
+
+    // aHTMLTooltip is used for both the browser UI and in-process <browser>s.
+    // Set an attribute for in-process pages such as about:preferences, so we
+    // can adjust the tooltip style (e.g. follow content's preferred color
+    // scheme) for that case. We only do this for tabbrowser <browser>s, since
+    // other in-process <browser>s (e.g. the sidebar) follow the chrome's style.
+    let htmlTooltip = document.getElementById("aHTMLTooltip");
+    htmlTooltip.addEventListener("popupshowing", () => {
+      let browser =
+        htmlTooltip.triggerNode?.documentGlobal.browsingContext.top
+          .embedderElement;
+      htmlTooltip.toggleAttribute(
+        "contenttooltip",
+        browser?.getTabBrowser() == gBrowser
+      );
+    });
 
     gNavToolbox.addEventListener("customizationstarting", CustomizationHandler);
     gNavToolbox.addEventListener("aftercustomization", CustomizationHandler);

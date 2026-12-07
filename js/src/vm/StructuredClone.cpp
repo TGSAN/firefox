@@ -1904,7 +1904,7 @@ bool JSStructuredCloneWriter::traverseSavedFrame(HandleObject obj) {
     return false;
   }
 
-  context()->markAtom(savedFrame->getSource());
+  context()->recordRef(savedFrame->getSource());
   val = StringValue(savedFrame->getSource());
   if (!writePrimitive(val)) {
     return false;
@@ -1922,7 +1922,7 @@ bool JSStructuredCloneWriter::traverseSavedFrame(HandleObject obj) {
 
   auto name = savedFrame->getFunctionDisplayName();
   if (name) {
-    context()->markAtom(name);
+    context()->recordRef(name);
   }
   val = name ? StringValue(name) : NullValue();
   if (!writePrimitive(val)) {
@@ -1931,7 +1931,7 @@ bool JSStructuredCloneWriter::traverseSavedFrame(HandleObject obj) {
 
   auto cause = savedFrame->getAsyncCause();
   if (cause) {
-    context()->markAtom(cause);
+    context()->recordRef(cause);
   }
   val = cause ? StringValue(cause) : NullValue();
   if (!writePrimitive(val)) {
@@ -3047,12 +3047,11 @@ bool JSStructuredCloneReader::readSharedWasmMemory(uint32_t nbytes,
     return false;
   }
   if (!payload.isObject() ||
-      !payload.toObject().is<SharedArrayBufferObject>() ||
-      payload.toObject().as<SharedArrayBufferObject>().isGrowable()) {
+      !payload.toObject().is<SharedArrayBufferObject>()) {
     JS_ReportErrorNumberASCII(context(), GetErrorMessage, nullptr,
                               JSMSG_SC_BAD_SERIALIZED_DATA,
                               "shared wasm memory must be backed by a "
-                              "non-growable SharedArrayBuffer");
+                              "SharedArrayBuffer");
     return false;
   }
 
@@ -3195,7 +3194,7 @@ bool JSStructuredCloneReader::startReadUnchecked(
       if (!in.readDouble(&d)) {
         return false;
       }
-      vp.setDouble(CanonicalizeNaN(d));
+      vp.setDouble(d);
       if (!PrimitiveToObject(context(), vp)) {
         return false;
       }
@@ -3410,7 +3409,7 @@ bool JSStructuredCloneReader::startReadUnchecked(
     default: {
       if (tag <= SCTAG_FLOAT_MAX) {
         double d = ReinterpretPairAsDouble(tag, data);
-        vp.setNumber(CanonicalizeNaN(d));
+        vp.setNumber(d);
         break;
       }
 

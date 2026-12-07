@@ -136,8 +136,11 @@ bool WebRenderBridgeChild::EndTransaction(
 
   TimeStamp fwdTime = TimeStamp::Now();
 
+  // Destroyed actors stay queued with the destroy commands that reference them.
+  nsTArray<OpDestroy> destroyedActors;
   if (!aRenderOffscreen) {
     MergeWebRenderParentCommands();
+    destroyedActors = std::move(mDestroyedActors);
   }
   aDisplayListData.mCommands = std::move(mParentCommands);
   aDisplayListData.mIdNamespace = mIdNamespace;
@@ -155,7 +158,7 @@ bool WebRenderBridgeChild::EndTransaction(
     CompositorThread()->Dispatch(NS_NewRunnableFunction(
         "WRBridgeInProcessSetDisplayList",
         [p, dl = std::move(aDisplayListData),
-         destroy = std::move(mDestroyedActors), fwdTxn = GetFwdTransactionId(),
+         destroy = std::move(destroyedActors), fwdTxn = GetFwdTransactionId(),
          txnId = aTransactionId, svg = aContainsSVGGroup, vsyncId = aVsyncId,
          vsyncStart = aVsyncStartTime, refreshStart = aRefreshStartTime,
          txnStart = aTxnStartTime, url = nsCString(aTxnURL), fwdTime,
@@ -168,7 +171,7 @@ bool WebRenderBridgeChild::EndTransaction(
         }));
   } else {
     ret = this->SendSetDisplayList(
-        std::move(aDisplayListData), mDestroyedActors, GetFwdTransactionId(),
+        std::move(aDisplayListData), destroyedActors, GetFwdTransactionId(),
         aTransactionId, aContainsSVGGroup, aVsyncId, aVsyncStartTime,
         aRefreshStartTime, aTxnStartTime, aTxnURL, fwdTime, payloads,
         aRenderOffscreen);
@@ -176,9 +179,11 @@ bool WebRenderBridgeChild::EndTransaction(
 
   // With multiple render roots, we may not have sent all of our
   // mParentCommands, so go ahead and go through our mParentCommands and ensure
-  // they get sent.
-  ProcessWebRenderParentCommands();
-  mDestroyedActors.Clear();
+  // they get sent. Destroy commands must stay queued after an offscreen
+  // transaction, until the main display list stops referencing their resources.
+  if (!aRenderOffscreen) {
+    ProcessWebRenderParentCommands();
+  }
   mIsInTransaction = false;
 
   return ret;
@@ -292,9 +297,12 @@ static void WriteFontFileData(const uint8_t* aData, uint32_t aLength,
 
   *sink->mFontKey = sink->mWrBridge->GetNextFontKey();
 
-  sink->mResources->AddRawFont(
-      *sink->mFontKey, Range<uint8_t>(const_cast<uint8_t*>(aData), aLength),
-      aIndex);
+  // A failed shmem write must not leave a key that WR never receives.
+  if (!sink->mResources->AddRawFont(
+          *sink->mFontKey, Range<uint8_t>(const_cast<uint8_t*>(aData), aLength),
+          aIndex)) {
+    *sink->mFontKey = {wr::IdNamespace{0}, 0};
+  }
 }
 
 static void WriteFontDescriptor(const uint8_t* aData, uint32_t aLength,
@@ -303,9 +311,12 @@ static void WriteFontDescriptor(const uint8_t* aData, uint32_t aLength,
 
   *sink->mFontKey = sink->mWrBridge->GetNextFontKey();
 
-  sink->mResources->AddFontDescriptor(
-      *sink->mFontKey, Range<uint8_t>(const_cast<uint8_t*>(aData), aLength),
-      aIndex);
+  // A failed shmem write must not leave a key that WR never receives.
+  if (!sink->mResources->AddFontDescriptor(
+          *sink->mFontKey, Range<uint8_t>(const_cast<uint8_t*>(aData), aLength),
+          aIndex)) {
+    *sink->mFontKey = {wr::IdNamespace{0}, 0};
+  }
 }
 
 void WebRenderBridgeChild::PushGlyphs(
@@ -374,8 +385,13 @@ Maybe<wr::FontKey> WebRenderBridgeChild::GetFontKeyForUnscaledFont(
           // not possible, then and only then fall back to getting the raw font
           // file data. If that fails, then the only thing left to do is signal
           // failure by returning a null font key.
-          if (!aUnscaled->GetFontDescriptor(WriteFontDescriptor, &sink) &&
-              !aUnscaled->GetFontFileData(WriteFontFileData, &sink)) {
+          bool ok = aUnscaled->GetFontDescriptor(WriteFontDescriptor, &sink) &&
+                    fontKey.mHandle != 0;
+          if (!ok) {
+            ok = aUnscaled->GetFontFileData(WriteFontFileData, &sink) &&
+                 fontKey.mHandle != 0;
+          }
+          if (!ok) {
             return Nothing();
           }
 
@@ -392,7 +408,7 @@ void WebRenderBridgeChild::RemoveExpiredFontKeys(
   if (mFontInstanceKeysDeleted != counter) {
     mFontInstanceKeysDeleted = counter;
     for (auto iter = mFontInstanceKeys.Iter(); !iter.Done(); iter.Next()) {
-      if (!iter.Key()) {
+      if (iter.Key().IsDead()) {
         aResourceUpdates.DeleteFontInstance(iter.Data());
         iter.Remove();
       }
@@ -402,7 +418,7 @@ void WebRenderBridgeChild::RemoveExpiredFontKeys(
   if (mFontKeysDeleted != counter) {
     mFontKeysDeleted = counter;
     for (auto iter = mFontKeys.Iter(); !iter.Done(); iter.Next()) {
-      if (!iter.Key()) {
+      if (iter.Key().IsDead()) {
         aResourceUpdates.DeleteFont(iter.Data());
         iter.Remove();
       }

@@ -12,7 +12,7 @@ use crate::{BufferMapResult, Message, QueueWriteDataSource, ServerMessage, SwapC
 use wgc::naga::front::wgsl::ImplementedLanguageExtension;
 use wgc::{command::RenderBundleEncoder, id, identity::IdentityManager};
 use wgt::{
-    error::WebGpuError, BufferAddress, BufferSize, DynamicOffset, IndexFormat, TextureFormat,
+    error::WebGpuError, BufferAddress, DynamicOffset, IndexFormat, TextureFormat,
 };
 
 use wgc::id::markers;
@@ -929,8 +929,7 @@ pub extern "C" fn wgpu_client_create_swap_chain(
     client: &Client,
     device_id: id::DeviceId,
     queue_id: id::QueueId,
-    width: i32,
-    height: i32,
+    desc: &wgt::TextureDescriptor<Option<&nsACString>, FfiSlice<TextureFormat>>,
     format: crate::SurfaceFormat,
     remote_texture_owner_id: crate::RemoteTextureOwnerId,
     use_shared_texture_in_swap_chain: bool,
@@ -943,9 +942,11 @@ pub extern "C" fn wgpu_client_create_swap_chain(
     let message = Message::CreateSwapChain {
         device_id,
         queue_id,
-        width,
-        height,
         format,
+        desc: desc.map_label_and_view_formats(
+            |_| (),
+            |view_formats| Cow::from(unsafe { view_formats.as_slice() }),
+        ),
         buffer_ids,
         remote_texture_owner_id,
         use_shared_texture_in_swap_chain,
@@ -2110,7 +2111,7 @@ pub extern "C" fn wgpu_render_bundle_set_vertex_buffer(
     slot: u32,
     buffer_id: Option<id::BufferId>,
     offset: BufferAddress,
-    size: Option<&BufferSize>,
+    size: Option<&BufferAddress>,
 ) {
     wgc::command::bundle_ffi::wgpu_render_bundle_set_vertex_buffer(
         bundle,
@@ -2127,7 +2128,7 @@ pub extern "C" fn wgpu_render_bundle_set_index_buffer(
     buffer: id::BufferId,
     index_format: IndexFormat,
     offset: BufferAddress,
-    size: Option<&BufferSize>,
+    size: Option<&BufferAddress>,
 ) {
     wgc::command::bundle_ffi::wgpu_render_bundle_set_index_buffer(
         encoder,

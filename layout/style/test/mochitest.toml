@@ -18,6 +18,7 @@ prefs = [
   "layout.css.style-queries.enabled=true",
   "layout.css.text-box.enabled=true",
   "layout.css.link-parameters.enabled=true",
+  "layout.css.ellipse-corners.enabled=true"
 ]
 support-files = [
   "animation_utils.js",
@@ -513,6 +514,8 @@ skip-if = [
 ["test_initial_computation.html"]
 
 ["test_initial_storage.html"]
+
+["test_inline_style_cc.html"]
 
 ["test_invalidation_basic.html"]
 

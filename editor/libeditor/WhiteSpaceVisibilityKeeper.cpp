@@ -892,7 +892,8 @@ WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesAt(
 
   const OwningNonNull<Text> textNode = *aPoint.ContainerAs<Text>();
   Result<InsertTextResult, nsresult> insertTextResultOrError =
-      aHTMLEditor.ReplaceTextWithTransaction(textNode, normalizedWhiteSpaces);
+      aHTMLEditor.ReplaceTextWithTransaction(textNode, normalizedWhiteSpaces,
+                                             InsertTextFor::NormalText);
   if (MOZ_UNLIKELY(insertTextResultOrError.isErr())) {
     NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
     return insertTextResultOrError.propagateErr();
@@ -986,7 +987,8 @@ WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesBefore(
       continue;
     }
     Result<InsertTextResult, nsresult> replaceWhiteSpacesResultOrError =
-        aHTMLEditor.ReplaceTextWithTransaction(*precedingTextNode, replaceData);
+        aHTMLEditor.ReplaceTextWithTransaction(*precedingTextNode, replaceData,
+                                               InsertTextFor::NormalText);
     if (MOZ_UNLIKELY(replaceWhiteSpacesResultOrError.isErr())) {
       NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
       return replaceWhiteSpacesResultOrError.propagateErr();
@@ -1102,7 +1104,8 @@ WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesAfter(
       continue;
     }
     Result<InsertTextResult, nsresult> replaceWhiteSpacesResultOrError =
-        aHTMLEditor.ReplaceTextWithTransaction(*followingTextNode, replaceData);
+        aHTMLEditor.ReplaceTextWithTransaction(*followingTextNode, replaceData,
+                                               InsertTextFor::NormalText);
     if (MOZ_UNLIKELY(replaceWhiteSpacesResultOrError.isErr())) {
       NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
       return replaceWhiteSpacesResultOrError.propagateErr();
@@ -1212,7 +1215,8 @@ WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesToSplitTextNodeAt(
                        : EditorDOMPoint::AtEndOf(*parentNode);
   }
   Result<InsertTextResult, nsresult> replaceWhiteSpacesResultOrError =
-      aHTMLEditor.ReplaceTextWithTransaction(textNode, replaceWhiteSpacesData);
+      aHTMLEditor.ReplaceTextWithTransaction(textNode, replaceWhiteSpacesData,
+                                             InsertTextFor::NormalText);
   if (MOZ_UNLIKELY(replaceWhiteSpacesResultOrError.isErr())) {
     NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
     return replaceWhiteSpacesResultOrError.propagateErr();
@@ -1495,6 +1499,9 @@ WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin(
       MOZ_ASSERT(rangeToDelete.StartRef().EqualsOrIsBefore(pointToSplit));
       rangeToDelete.SetEnd(std::move(pointToSplit));
     }
+    if (NS_WARN_IF(!rangeToDelete.IsPositionedAndValidInComposedDoc())) {
+      return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+    }
   } else {
     AutoTrackDOMRange trackRangeToDelete(aHTMLEditor.RangeUpdaterRef(),
                                          &rangeToDelete);
@@ -1556,6 +1563,9 @@ WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin(
       return afterLastVisibleThingOrError.propagateErr();
     }
     trackRangeToDelete.Flush(StopTracking::Yes);
+    if (NS_WARN_IF(!rangeToDelete.IsPositionedAndValidInComposedDoc())) {
+      return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+    }
     EditorDOMPoint pointToSplit = afterLastVisibleThingOrError.unwrap();
     if (pointToSplit.IsSet() && pointToSplit != rangeToDelete.StartRef()) {
       MOZ_ASSERT(pointToSplit.EqualsOrIsBefore(rangeToDelete.EndRef()));
@@ -1616,7 +1626,8 @@ WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToDeleteCharacters(
     Result<InsertTextResult, nsresult>
         replaceFollowingWhiteSpacesResultOrError =
             aHTMLEditor.ReplaceTextWithTransaction(
-                aTextNode, normalizedFollowingWhiteSpacesData);
+                aTextNode, normalizedFollowingWhiteSpacesData,
+                InsertTextFor::NormalText);
     if (MOZ_UNLIKELY(replaceFollowingWhiteSpacesResultOrError.isErr())) {
       NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
       return replaceFollowingWhiteSpacesResultOrError.propagateErr();
@@ -1632,7 +1643,8 @@ WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToDeleteCharacters(
     Result<InsertTextResult, nsresult>
         replacePrecedingWhiteSpacesResultOrError =
             aHTMLEditor.ReplaceTextWithTransaction(
-                aTextNode, normalizedPrecedingWhiteSpacesData);
+                aTextNode, normalizedPrecedingWhiteSpacesData,
+                InsertTextFor::NormalText);
     if (MOZ_UNLIKELY(replacePrecedingWhiteSpacesResultOrError.isErr())) {
       NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
       return replacePrecedingWhiteSpacesResultOrError.propagateErr();
@@ -2194,6 +2206,11 @@ WhiteSpaceVisibilityKeeper::InsertTextOrInsertOrUpdateCompositionString(
                 pointToInsert.GetContainer())
                 ? pointToInsert.GetContainerOrContainerParentElement()
                 : &aEditingHost;
+        // If we're replacing text, the insertion point needs to be in a Text
+        // after removing unnecessary line break.
+        const bool expectPointToInsertInText =
+            pointToInsert.GetContainer()->IsText() &&
+            insertTextData.ReplaceLength();
         {
           AutoTrackDOMPoint trackCurrentPoint(aHTMLEditor.RangeUpdaterRef(),
                                               &pointToInsert);
@@ -2206,7 +2223,9 @@ WhiteSpaceVisibilityKeeper::InsertTextOrInsertOrUpdateCompositionString(
             return deleteLineBreakResultOrError.propagateErr();
           }
         }
-        if (NS_WARN_IF(!pointToInsert.IsSetAndValidInComposedDoc())) {
+        if (NS_WARN_IF(!pointToInsert.IsSetAndValidInComposedDoc()) ||
+            NS_WARN_IF(expectPointToInsertInText &&
+                       !pointToInsert.GetContainer()->IsText())) {
           return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
         }
       }
@@ -2216,7 +2235,7 @@ WhiteSpaceVisibilityKeeper::InsertTextOrInsertOrUpdateCompositionString(
   MOZ_ASSERT_IF(insertTextData.ReplaceLength(), pointToInsert.IsInTextNode());
   Result<InsertTextResult, nsresult> insertOrReplaceTextResultOrError =
       aHTMLEditor.InsertOrReplaceTextWithTransaction(pointToInsert,
-                                                     insertTextData);
+                                                     insertTextData, aPurpose);
   if (MOZ_UNLIKELY(insertOrReplaceTextResultOrError.isErr())) {
     NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
     return insertOrReplaceTextResultOrError;
@@ -2365,7 +2384,8 @@ nsresult WhiteSpaceVisibilityKeeper::
   const OwningNonNull<Text> text(textNode);
   Result<InsertTextResult, nsresult> normalizeWhiteSpaceSequenceResultOrError =
       aHTMLEditor.ReplaceTextWithTransaction(
-          text, firstOffset, endOffset - firstOffset, normalizedString);
+          text, firstOffset, endOffset - firstOffset, normalizedString,
+          InsertTextFor::NormalText);
   if (MOZ_UNLIKELY(normalizeWhiteSpaceSequenceResultOrError.isErr())) {
     NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
     return normalizeWhiteSpaceSequenceResultOrError.unwrapErr();
@@ -2610,55 +2630,6 @@ WhiteSpaceVisibilityKeeper::DeleteContentNodeAndJoinTextNodesAroundIt(
   }
   return CaretPoint(
       joinTextNodesResultOrError.unwrap().AtJoinedPoint<EditorDOMPoint>());
-}
-
-// static
-nsresult WhiteSpaceVisibilityKeeper::ReplaceTextAndRemoveEmptyTextNodes(
-    HTMLEditor& aHTMLEditor, const EditorDOMRangeInTexts& aRangeToReplace,
-    const nsAString& aReplaceString) {
-  MOZ_ASSERT(aRangeToReplace.IsPositioned());
-  MOZ_ASSERT(aRangeToReplace.StartRef().IsSetAndValid());
-  MOZ_ASSERT(aRangeToReplace.EndRef().IsSetAndValid());
-  MOZ_ASSERT(aRangeToReplace.StartRef().IsBefore(aRangeToReplace.EndRef()));
-
-  {
-    Result<InsertTextResult, nsresult> caretPointOrError =
-        aHTMLEditor.ReplaceTextWithTransaction(
-            MOZ_KnownLive(*aRangeToReplace.StartRef().ContainerAs<Text>()),
-            aRangeToReplace.StartRef().Offset(),
-            aRangeToReplace.InSameContainer()
-                ? aRangeToReplace.EndRef().Offset() -
-                      aRangeToReplace.StartRef().Offset()
-                : aRangeToReplace.StartRef().ContainerAs<Text>()->TextLength() -
-                      aRangeToReplace.StartRef().Offset(),
-            aReplaceString);
-    if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-      NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
-      return caretPointOrError.unwrapErr();
-    }
-    // Ignore caret suggestion because there was
-    // AutoTransactionsConserveSelection.
-    caretPointOrError.unwrap().IgnoreCaretPointSuggestion();
-  }
-
-  if (aRangeToReplace.InSameContainer()) {
-    return NS_OK;
-  }
-
-  Result<CaretPoint, nsresult> caretPointOrError =
-      aHTMLEditor.DeleteTextAndTextNodesWithTransaction(
-          EditorDOMPointInText::AtEndOf(
-              *aRangeToReplace.StartRef().ContainerAs<Text>()),
-          aRangeToReplace.EndRef(),
-          HTMLEditor::TreatEmptyTextNodes::KeepIfContainerOfRangeBoundaries);
-  if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-    NS_WARNING("HTMLEditor::DeleteTextAndTextNodesWithTransaction() failed");
-    return caretPointOrError.unwrapErr();
-  }
-  // Ignore caret suggestion because there was
-  // AutoTransactionsConserveSelection.
-  caretPointOrError.unwrap().IgnoreCaretPointSuggestion();
-  return NS_OK;
 }
 
 // static

@@ -80,6 +80,8 @@ skip-if = [
 
 ["browser_aiwindow_kit_mention.js"]
 
+["browser_aiwindow_last_usage_timestamp.js"]
+
 ["browser_aiwindow_memories.js"]
 
 ["browser_aiwindow_memories_toggle_prefs.js"]
@@ -107,6 +109,8 @@ skip-if = [
 ["browser_aiwindow_smartbar_interactions.js"]
 
 ["browser_aiwindow_smartbar_keyboard_navigation.js"]
+
+["browser_aiwindow_smartbar_placeholder.js"]
 
 ["browser_aiwindow_smartbar_suggestions.js"]
 
@@ -205,6 +209,7 @@ skip-if = [
 ["browser_smartwindow_request_response_telemetry.js"]
 skip-if = [
   "os == 'win' && debug && standalone", # Bug 2028654
+  "os == 'win' && opt", # Bug 2030788
 ]
 
 ["browser_smartwindow_retry_context.js"]
@@ -245,5 +250,7 @@ skip-if = [
   "os == 'win' && os_version == '11.26200' && arch == 'x86'", # Bug 2024015
   "os == 'win' && os_version == '11.26200' && arch == 'x86_64'", # Bug 2024015
 ]
+
+["browser_smartwindow_topsites.js"]
 
 ["browser_smartwindow_uitool_telemetry.js"]

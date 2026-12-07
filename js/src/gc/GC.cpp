@@ -252,6 +252,7 @@
 #include "js/HeapAPI.h"  // JS::GCCellPtr
 #include "js/Printer.h"
 #include "js/SliceBudget.h"
+#include "util/Denormals.h"
 #include "util/DifferentialTesting.h"
 #include "vm/BigIntType.h"
 #include "vm/EnvironmentObject.h"
@@ -512,7 +513,7 @@ GCRuntime::GCRuntime(JSRuntime* rt)
       incrementalGCEnabled(TuningDefaults::IncrementalGCEnabled),
       perZoneGCEnabled(TuningDefaults::PerZoneGCEnabled),
       numActiveZoneIters(0),
-      grayBitsValid(true),
+      grayBitsInvalid(0),
       majorGCTriggerReason(JS::GCReason::NO_REASON),
       minorGCNumber(0),
       majorGCNumber(0),
@@ -2378,7 +2379,7 @@ void js::gc::BackgroundDecommitTask::run(AutoLockHelperThreadState& lock) {
 
       // To help minimize the total number of chunks needed over time, sort the
       // available chunks list so that we allocate into more-used chunks first.
-      for (AllZonesIter zone(gc->rt); !zone.done(); zone.next()) {
+      for (AllZonesIter zone(gc); !zone.done(); zone.next()) {
         zone->availableChunks(gcLock).sort();
       }
 
@@ -3400,6 +3401,7 @@ void GCRuntime::beginMarkPhase(AutoGCSession& session) {
 
   MOZ_ASSERT(!hasDelayedMarking());
   MOZ_ASSERT(!hasAnyDeferredWeakMaps());
+  haveAllImplicitEdges_ = true;
   for (auto& marker : markers) {
     marker->start();
   }
@@ -3418,7 +3420,7 @@ void GCRuntime::beginMarkPhase(AutoGCSession& session) {
 
     if (atomsZone()->wasGCStarted() && HasUncollectedNonAtomZones(this)) {
       atomsUsedByUncollectedZones =
-          atomMarking.getOrMarkAtomsUsedByUncollectedZones(this);
+          atomReferences.getOrMarkAtomsUsedByUncollectedZones(this);
     }
   }
 
@@ -3570,7 +3572,7 @@ bool GCRuntime::initMultiThreadedMarkers() {
   return true;
 }
 
-inline IncrementalProgress ToIncrementalProgress(bool finished) {
+static inline IncrementalProgress ToIncrementalProgress(bool finished) {
   return finished ? Finished : NotFinished;
 }
 
@@ -3579,18 +3581,24 @@ IncrementalProgress GCRuntime::markPhase(SliceBudget& budget) {
 
   markSliceCount++;
 
-  finishAnyConcurrentMarking(budget);
+  bool finishedMainThreadOnlyMarking = finishAnyConcurrentMarking(budget);
 
   auto [mainThreadBudget, helperThreadBudget] = budgetConcurrentMarking(budget);
 
-  markSynchronously(mainThreadBudget, useParallelMarking);
+  IncrementalProgress result =
+      markSynchronously(mainThreadBudget, useParallelMarking);
 
-  if (hasMarkingWork()) {
+  if (!marker().isMarkStackEmpty()) {
+    MOZ_ASSERT(result == NotFinished);
     maybeStartConcurrentMarking(helperThreadBudget);
     return NotFinished;
   }
 
-  return Finished;
+  if (!finishedMainThreadOnlyMarking) {
+    return NotFinished;
+  }
+
+  return result;
 }
 
 IncrementalProgress GCRuntime::markSynchronously(
@@ -3620,11 +3628,7 @@ IncrementalProgress GCRuntime::markSynchronously(
     MOZ_ASSERT(reportTime);
     MOZ_ASSERT(!isBackgroundMarking());
 
-    if (!ParallelMarker::mark(this, sliceBudget)) {
-      return NotFinished;
-    }
-
-    return Finished;
+    return ToIncrementalProgress(ParallelMarker::mark(this, sliceBudget));
   }
 
   return ToIncrementalProgress(
@@ -3638,11 +3642,7 @@ bool GCRuntime::hasMarkingWork() const {
     }
   }
 
-  if (hasDelayedMarking()) {
-    return true;
-  }
-
-  return false;
+  return hasDelayedMarking();
 }
 
 void GCRuntime::drainMarkStack() {
@@ -3868,6 +3868,7 @@ void GCRuntime::checkGCStateNotInUse() {
   MOZ_ASSERT(!hasDelayedMarking());
   MOZ_ASSERT(!hasAnyDeferredWeakMaps());
   MOZ_ASSERT(!lastMarkSlice);
+  MOZ_ASSERT(!(grayBitsInvalid & GrayBitsInvalidatedInCurrentGC));
 
   MOZ_ASSERT(!disableBarriersForSweeping);
   MOZ_ASSERT(foregroundFinalizedArenas.ref().isNothing());
@@ -4100,11 +4101,12 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
         zone->arenas.mergeArenasFromCollectingLists();
       }
 
+      incrementalState = State::NotActive;
+
       // The gray marking state may not be valid. We don't do gray unmarking
       // when zones are in the Prepare state.
       setGrayBitsInvalid();
 
-      incrementalState = State::NotActive;
       checkGCStateNotInUse();
       break;
 
@@ -4130,11 +4132,6 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
       for (GCCompartmentsIter c(rt); !c.done(); c.next()) {
         resetGrayList(c);
       }
-
-      // The gray marking state may not be valid. We depend on the mark stack to
-      // do gray unmarking in zones that are being marked by the GC and we've
-      // just cancelled that part way through.
-      setGrayBitsInvalid();
 
       // Wait for sweeping of nursery owned sized allocations to finish.
       nursery().joinSweepTask();
@@ -4163,6 +4160,11 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
 
       lastMarkSlice = false;
       incrementalState = State::Finish;
+
+      // The gray marking state may not be valid. We depend on the mark stack to
+      // do gray unmarking in zones that are being marked by the GC and we've
+      // just cancelled that part way through.
+      setGrayBitsInvalid();
 
 #ifdef DEBUG
       for (auto& marker : markers) {
@@ -4213,9 +4215,12 @@ GCRuntime::IncrementalResult GCRuntime::resetIncrementalGC(
 }
 
 void GCRuntime::setGrayBitsInvalid() {
-  waitBackgroundSweepEnd();
-  grayBitsValid = false;
-  atomMarking.unmarkAllGrayReferences(this);
+  uint32_t bitsToSet = GrayBitsInvalid;
+  if (state() >= State::MarkRoots && state() <= State::Sweep) {
+    // This is cleared in GCRuntime::endSweepPhase.
+    bitsToSet |= GrayBitsInvalidatedInCurrentGC;
+  }
+  grayBitsInvalid |= bitsToSet;
 }
 
 void GCRuntime::disableIncrementalBarriers() {
@@ -4283,11 +4288,11 @@ void GCRuntime::maybeStartConcurrentMarking(SliceBudget& budget) {
 #endif
 }
 
-void GCRuntime::finishAnyConcurrentMarking(JS::SliceBudget& budget) {
+bool GCRuntime::finishAnyConcurrentMarking(JS::SliceBudget& budget) {
 #ifdef JS_GC_CONCURRENT_MARKING
   if (!useConcurrentMarking) {
     MOZ_ASSERT(!isBackgroundMarking());
-    return;
+    return true;
   }
 
   pauseBackgroundMarking();
@@ -4299,13 +4304,20 @@ void GCRuntime::finishAnyConcurrentMarking(JS::SliceBudget& budget) {
   }
 
   // Perform as much main-thread-only marking as we can within the budget.
-  concurrentMarker().processMainThreadBuffers(budget);
+  bool result = concurrentMarker().processMainThreadBuffers(budget);
 
   GCMarker::moveAllWork(&marker(), &concurrentMarker());
 
   if (!canMarkConcurrently()) {
+    // Abort concurrent marking. Ensure main thread buffers are traced first.
+    SliceBudget unlimitedBudget = SliceBudget::unlimited();
+    concurrentMarker().processMainThreadBuffers(unlimitedBudget);
     useConcurrentMarking = NoConcurrentMarking;
   }
+
+  return result;
+#else
+  return true;
 #endif
 }
 
@@ -4532,7 +4544,7 @@ void GCRuntime::incrementalSlice(SliceBudget& budget, JS::GCReason reason,
         }
       }
 
-      atomMarking.mergePendingFreeArenaIndexes(this);
+      atomReferences.mergePendingFreeArenaIndexes(this);
 
       {
         AutoLockGC lock(this);
@@ -4999,6 +5011,9 @@ MOZ_NEVER_INLINE GCRuntime::IncrementalResult GCRuntime::gcCycle(
   // This reason is used internally. See below.
   MOZ_ASSERT(reason != JS::GCReason::RESET);
 
+  // We should be running with denormals enabled.
+  MOZ_ASSERT(!DenormalsDisabled());
+
   // Background finalization and decommit are finished by definition before we
   // can start a new major GC.  Background allocation may still be running, but
   // that's OK because chunk pools are protected by the GC lock.
@@ -5298,17 +5313,26 @@ void GCRuntime::collect(bool nonincrementalByAPI, const SliceBudget& budget,
     maybeDoCycleCollection();
   }
 
-#ifdef JS_GC_ZEAL
   if (!isIncrementalGCInProgress()) {
+#ifdef JS_GC_ZEAL
     if (hasZealMode(ZealMode::CheckHeapAfterGC)) {
       gcstats::AutoPhase ap(stats(), gcstats::PhaseKind::TRACE_HEAP);
       CheckHeapAfterGC(rt);
     }
-    if (hasZealMode(ZealMode::CheckGrayMarking)) {
+    if (hasZealMode(ZealMode::CheckGrayMarking)
+#  ifdef DEBUG
+        || foundUnexpectedGrayCells
+#  endif
+    ) {
       MOZ_RELEASE_ASSERT(CheckGrayMarkingState(rt));
     }
-  }
 #endif
+
+    MOZ_ASSERT(!foundUnexpectedGrayCells,
+               "JS::AssertCellIsNotGray found unexpected gray cells after "
+               "their zone had been marked");
+  }
+
   JS_LOG(gc, Info, "end slice in state %s", StateName(incrementalState));
 
   UnscheduleZones(this);
@@ -6001,6 +6025,22 @@ JS_PUBLIC_API bool js::gc::detail::CellIsMarkedGrayIfKnown(
 
 #ifdef DEBUG
 
+static void DeferGrayMarkingCheck(Zone* zone, const Cell* cell) {
+  // Add the cell to the zone's vector of cells to check. These are checked
+  // after the zone transitions from marking to sweeping in
+  // GCRuntime::beginSweepingSweepGroup.
+
+  auto& cells = zone->cellsToAssertNotGray();
+  if (!cells.empty() && cells.back() == cell) {
+    return;
+  }
+
+  AutoEnterOOMUnsafeRegion oomUnsafe;
+  if (!cells.append(cell)) {
+    oomUnsafe.crash("Can't append to delayed gray checks list");
+  }
+}
+
 JS_PUBLIC_API void js::gc::detail::AssertCellIsNotGray(const Cell* cell) {
   if (!cell->isTenured()) {
     return;
@@ -6032,15 +6072,17 @@ JS_PUBLIC_API void js::gc::detail::AssertCellIsNotGray(const Cell* cell) {
     // non-black cells until we finish gray marking.
 
     if (!tc->isMarkedBlack()) {
-      AutoEnterOOMUnsafeRegion oomUnsafe;
-      if (!zone->cellsToAssertNotGray().append(cell)) {
-        oomUnsafe.crash("Can't append to delayed gray checks list");
-      }
+      DeferGrayMarkingCheck(zone, cell);
     }
     return;
   }
 
-  MOZ_ASSERT(!tc->isMarkedGray());
+  if (!tc->isMarkedGray()) {
+    return;
+  }
+
+  const char* kind = JS::GCTraceKindToAscii(cell->getTraceKind());
+  MOZ_CRASH_UNSAFE_PRINTF("AssertCellIsNotGray: Found gray %s %p", kind, cell);
 }
 
 extern JS_PUBLIC_API bool js::gc::detail::ObjectIsMarkedBlack(

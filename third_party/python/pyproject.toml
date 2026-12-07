@@ -11,7 +11,7 @@ dependencies = [
     "attrs~=25.3",
     "blessed~=1.19",
     "cbor2~=5.8",
-    "certifi==2025.6.15",
+    "certifi==2026.10.19",
     "click==8.1.7",
     "colorama==0.4.6",
     "compare-locales~=9.0",
@@ -33,7 +33,7 @@ dependencies = [
     "markdown-it-py==3.0.0",
     "moz-l10n~=0.11.3",
     "mozilla-repo-urls==0.1.1",
-    "mozilla-version~=4.1",
+    "mozilla-version~=5.1",
     # Needs >=6.7 for Python 3.14 wheels.
     "multidict~=6.7",
     "packaging~=25.0",

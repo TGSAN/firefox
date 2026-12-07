@@ -174,6 +174,8 @@ XPCOMUtils.defineLazyServiceGetters(lazy, {
 });
 
 ChromeUtils.defineESModuleGetters(lazy, {
+  AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
+  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   AIWindow:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
   AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
@@ -1104,6 +1106,17 @@ var SessionStoreInternal = {
   // whether a setBrowserState call is in progress
   _browserSetState: false,
 
+  // True when restore was triggered by the user's "Open previous windows and
+  // tabs" setting (browser.startup.page == 3), as opposed to a crash or
+  // update restore. Used after restoration completes to decide whether to
+  // open a new tab for the user.
+  _isUserConfiguredRestore: false,
+
+  // True when a URL was provided on the command line at startup
+  // (e.g. `firefox https://example.com`). When true, the new-tab-on-restore
+  // feature is preempted since the user already has a destination.
+  _cmdLineHadURLOnStartup: false,
+
   // time in milliseconds when the session was started (saved across sessions),
   // defaults to now if no session was restored or timestamp doesn't exist
   _sessionStartTime: Date.now(),
@@ -1446,6 +1459,14 @@ var SessionStoreInternal = {
       }
     }
 
+    if (
+      ss.sessionType == ss.RESUME_SESSION &&
+      !this._prefBranch.getBoolPref("sessionstore.resume_session_once") &&
+      !ss.previousSessionCrashed
+    ) {
+      this._isUserConfiguredRestore = true;
+    }
+
     // at this point, we've as good as resumed the session, so we can
     // clear the resume_session_once flag, if it's set
     if (
@@ -1560,6 +1581,11 @@ var SessionStoreInternal = {
       "sessionstore.restore_on_demand"
     );
     this._prefBranch.addObserver("sessionstore.restore_on_demand", this, true);
+
+    Glean.sessionRestore.newTabOnRestoreEnabled.set(
+      this._prefBranch.getBoolPref("sessionstore.newTabOnRestore", false)
+    );
+    this._prefBranch.addObserver("sessionstore.newTabOnRestore", this, true);
   },
 
   /**
@@ -2154,6 +2180,8 @@ var SessionStoreInternal = {
           lazy.SessionCookies.restore(aInitialState.cookies || []);
 
           let overwrite = this._isCmdLineEmpty(aWindow, aInitialState);
+
+          this._cmdLineHadURLOnStartup = !overwrite;
           let options = { firstWindow: true, overwriteTabs: overwrite };
           this.restoreWindows(aWindow, aInitialState, options);
         }
@@ -2254,6 +2282,11 @@ var SessionStoreInternal = {
           let state = { windows: [newWindowState] };
           let options = { overwriteTabs: this._isCmdLineEmpty(aWindow, state) };
           this.restoreWindow(aWindow, newWindowState, options);
+          // Unlike #restoreWindowsFeaturesAndTabs, we restore into the window
+          // directly, so notify here as well. Consumers such as
+          // SidebarController wait for this to know that the state we handed
+          // them is all they are going to get.
+          Services.obs.notifyObservers(aWindow, NOTIFY_SINGLE_WINDOW_RESTORED);
         }
       }
       // we actually restored the session just now.
@@ -2272,6 +2305,14 @@ var SessionStoreInternal = {
       let lastSessionState = LastSession.getState();
       this._globalState.setFromState(lastSessionState);
       lazy.SessionCookies.restore(lastSessionState.cookies || []);
+      if (
+        !Services.prefs.getBoolPref(
+          "browser.sessionstore.resume_session_once",
+          false
+        )
+      ) {
+        this._isUserConfiguredRestore = true;
+      }
       this.restoreWindows(aWindow, lastSessionState, {
         firstWindow: true,
       });
@@ -3253,6 +3294,11 @@ var SessionStoreInternal = {
           "sessionstore.closedTabsFromClosedWindows"
         );
         this._closedObjectsChanged = true;
+        break;
+      case "sessionstore.newTabOnRestore":
+        Glean.sessionRestore.newTabOnRestoreEnabled.set(
+          this._prefBranch.getBoolPref("sessionstore.newTabOnRestore", false)
+        );
         break;
     }
   },
@@ -6165,9 +6211,6 @@ var SessionStoreInternal = {
    */
   prepareConnectionToHost(tab, url) {
     if (url && !url.startsWith("about:")) {
-      let principal = Services.scriptSecurityManager.createNullPrincipal({
-        userContextId: tab.userContextId,
-      });
       let browsingContext = tab.linkedBrowser.browsingContext;
       let callbacks = {
         QueryInterface: ChromeUtils.generateQI(["nsIInterfaceRequestor"]),
@@ -6181,7 +6224,20 @@ var SessionStoreInternal = {
       };
       try {
         let uri = Services.io.newURI(url);
-        Services.io.speculativeConnect(uri, principal, callbacks, false);
+        let isPrivate = PrivateBrowsingUtils.isBrowserPrivate(
+          tab.linkedBrowser
+        );
+        Services.io.speculativeConnectWithOriginAttributes(
+          uri,
+          {
+            userContextId: tab.userContextId,
+            privateBrowsingId: isPrivate ? 1 : 0,
+            // Necko doesn't add the partitionKey when given origin attributes.
+            partitionKey: ChromeUtils.getPartitionKeyFromURL(url, "", false),
+          },
+          callbacks,
+          false
+        );
         return true;
       } catch (error) {
         // Can't setup speculative connection for this url.
@@ -6756,8 +6812,23 @@ var SessionStoreInternal = {
     var isTaskbarTab =
       aWindow.document.documentElement.hasAttribute("taskbartab");
 
+    // A restored window keeps its saved type: Classic stays Classic and Smart
+    // stays Smart, for both automatic (startup.page=3 / crash) and manual
+    // "Restore previous session" restores.
+    // The only exception is the new startup window when Smart Window is the user's
+    // default and we are NOT auto-restoring a session.
+    // aOptions.firstWindow is set only for the initial startup window (manual
+    // restores don't set it), and willRestore() is true only for automatic
+    // restore / crash recovery — so this forces Smart for a genuinely new
+    // default startup window, never for a window restored from a saved session.
+    const isNewDefaultStartupWindow =
+      aOptions.firstWindow &&
+      !lazy.SessionStartup.willRestore() &&
+      lazy.AIWindow.shouldOpenAsSmartWindow();
     const shouldBeAIWindow =
-      !!aWinData.isAIWindow && lazy.AIWindow.isAIWindowEnabled();
+      isNewDefaultStartupWindow ||
+      (!!aWinData.isAIWindow && lazy.AIWindow.isAIWindowEnabled());
+
     const trigger = aOptions.trigger ?? "open_browser";
 
     if (lazy.AIWindow.isAIWindowActive(aWindow) !== shouldBeAIWindow) {
@@ -7741,6 +7812,7 @@ var SessionStoreInternal = {
       if (!this._browserSetState) {
         Services.obs.notifyObservers(null, NOTIFY_WINDOWS_RESTORED);
         this._log.debug(`All ${this._restoreCount} windows restored`);
+        this.maybeOpenNewTabAfterRestore();
         this._deferredAllWindowsRestored.resolve();
       } else {
         // _browserSetState is used only by tests, and it uses an alternate
@@ -7762,6 +7834,110 @@ var SessionStoreInternal = {
       this._browserSetState = false;
       this._restoreCount = -1;
     },
+
+  _isNewTabURL(url) {
+    return url == lazy.AboutNewTab.newTabURL;
+  },
+
+  _getActiveURLFromTabData(tabData) {
+    if (!tabData?.entries?.length) {
+      return null;
+    }
+    let activeIndex = (tabData.index || tabData.entries.length) - 1;
+    activeIndex = Math.min(activeIndex, tabData.entries.length - 1);
+    activeIndex = Math.max(activeIndex, 0);
+    return tabData.entries[activeIndex]?.url;
+  },
+
+  maybeOpenNewTabAfterRestore() {
+    this._log.debug("Possibly adding new tab after restore");
+
+    if (!this._isUserConfiguredRestore) {
+      this._log.debug("Exiting early, restore is not user configured");
+      return;
+    }
+
+    lazy.NimbusFeatures.sessionRestoreNewTab.recordExposureEvent();
+
+    let newTabOnRestore = Services.prefs.getBoolPref(
+      "browser.sessionstore.newTabOnRestore",
+      false
+    );
+    let showSetting = Services.prefs.getBoolPref(
+      "browser.sessionstore.newTabOnRestore.showSetting",
+      false
+    );
+
+    if (!newTabOnRestore || !showSetting) {
+      this._log.debug("Exiting early, this feature is disabled");
+
+      Glean.sessionRestore.startupSessionAutoRestored.record({
+        new_tab_action: "disabled",
+      });
+      return;
+    }
+
+    if (this._cmdLineHadURLOnStartup) {
+      this._log.debug(
+        "Exiting early, this window was opened with a cmdline prompt"
+      );
+
+      Glean.sessionRestore.startupSessionAutoRestored.record({
+        new_tab_action: "preempted",
+      });
+      return;
+    }
+
+    let win = lazy.BrowserWindowTracker.getTopWindow();
+    if (!win) {
+      return;
+    }
+
+    // Let's find if the right-most tab or the selected tab is already newtab
+    // using the cached restore state since it's possible that the actual pages
+    // haven't loaded yet (and can potentially still be about:blank)
+    let windowState = this._windows[win.__SSi];
+    if (windowState?.tabs?.length) {
+      let selectedIndex = (windowState.selected || 1) - 1;
+      let selectedURL = this._getActiveURLFromTabData(
+        windowState.tabs[selectedIndex]
+      );
+      if (this._isNewTabURL(selectedURL)) {
+        Glean.sessionRestore.startupSessionAutoRestored.record({
+          new_tab_action: "reused",
+        });
+
+        this._log.debug(
+          "Exiting early, the user is already focused on a new tab"
+        );
+
+        return;
+      }
+
+      let lastTabURL = this._getActiveURLFromTabData(windowState.tabs.at(-1));
+      if (this._isNewTabURL(lastTabURL)) {
+        win.gBrowser.selectedTab = win.gBrowser.visibleTabs.at(-1);
+        Glean.sessionRestore.startupSessionAutoRestored.record({
+          new_tab_action: "reused",
+        });
+
+        this._log.debug("Exiting early, the last tab is a new tab already");
+
+        return;
+      }
+    }
+
+    // We're done validating, let's add a new tab and focus it!
+    let newTab = win.gBrowser.addTrustedTab(lazy.AboutNewTab.newTabURL, {
+      triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+    });
+    win.gBrowser.selectedTab = newTab;
+    Glean.sessionRestore.startupSessionAutoRestored.record({
+      new_tab_action: "opened",
+    });
+
+    this._log.debug("Successfully injected a new tab to the session");
+  },
 
   /**
    * Set the given window's busy state
@@ -8265,10 +8441,34 @@ var SessionStoreInternal = {
 
     // We have a user typed value, load that with fixup:
     let loadPromise = this._waitForStateStop(browser, tabData.userTypedValue);
-    browser.browsingContext.fixupAndLoadURIString(tabData.userTypedValue, {
-      loadFlags: Ci.nsIWebNavigation.LOAD_FLAGS_ALLOW_THIRD_PARTY_FIXUP,
-      triggeringPrincipal,
-    });
+    try {
+      browser.browsingContext.fixupAndLoadURIString(tabData.userTypedValue, {
+        loadFlags: Ci.nsIWebNavigation.LOAD_FLAGS_ALLOW_THIRD_PARTY_FIXUP,
+        triggeringPrincipal,
+      });
+    } catch (ex) {
+      // Bug 1986173: userTypedValue is the raw text that the user typed, not
+      // the search URL that the address bar built from it. If the text is a
+      // search term, fixup can fail if the search service, which is
+      // lazy-loaded, is not ready. In this case, restore the history entry and
+      // show the typed value in the address bar.
+      this._log.warn(`Could not load the typed value: ${ex}`);
+      this._restoreListeners.get(browser.permanentKey)?.unregister(false);
+      let { userTypedValue } = tabData;
+      return this._restoreTabEntry(browser, {
+        ...tabData,
+        userTypedValue: null,
+      }).then(() => {
+        if (browser.userTypedValue) {
+          return;
+        }
+        browser.userTypedValue = userTypedValue;
+        let win = browser.documentGlobal;
+        if (win.gBrowser.selectedBrowser == browser) {
+          win.gURLBar.setURI();
+        }
+      });
+    }
 
     return loadPromise;
   },

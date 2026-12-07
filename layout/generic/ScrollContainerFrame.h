@@ -337,6 +337,10 @@ class ScrollContainerFrame : public nsContainerFrame,
    private:
     friend class ScrollContainerFrame;
     const nsRect& GetOrCompute();
+    // Drop any cached value so the next GetScrolledRect() recomputes it. Used
+    // when an operation legitimately changes the scrolled rect while the cache
+    // is alive.
+    void Invalidate() { mComputed = false; }
 
     ScrollContainerFrame* const mFrame;
     const nsIFrame* const mReferenceFrame;
@@ -495,9 +499,11 @@ class ScrollContainerFrame : public nsContainerFrame,
    * aScrollPosition afterward. It tries to scroll as close to
    * aScrollPosition as possible while scrolling by an integer
    * number of layer pixels (so the operation is fast and looks clean).
+   * Returns false if the frame was destroyed.
    */
-  void ScrollToCSSPixelsForApz(const CSSPoint& aScrollPosition,
-                               ScrollSnapTargetIds&& aLastSnapTargetIds);
+  [[nodiscard]] bool ScrollToCSSPixelsForApz(
+      const CSSPoint& aScrollPosition,
+      ScrollSnapTargetIds&& aLastSnapTargetIds);
 
   /**
    * Returns the scroll position in integer CSS pixels, rounded to the nearest

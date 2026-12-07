@@ -217,7 +217,8 @@ TextEditor::InsertLineFeedCharacterAtSelection() {
   // Insert a linefeed character.
   Result<InsertTextResult, nsresult> insertTextResult =
       InsertTextWithTransaction(u"\n"_ns, pointToInsert,
-                                InsertTextTo::ExistingTextNodeIfAvailable);
+                                InsertTextTo::ExistingTextNodeIfAvailable,
+                                InsertTextFor::NormalText);
   if (MOZ_UNLIKELY(insertTextResult.isErr())) {
     NS_WARNING("TextEditor::InsertTextWithTransaction(\"\\n\") failed");
     return insertTextResult.propagateErr();
@@ -378,7 +379,7 @@ Result<EditActionResult, nsresult> TextEditor::HandleInsertText(
   uint32_t start = 0;
   if (IsPasswordEditor()) {
     if (GetComposition() && !GetComposition()->String().IsEmpty()) {
-      start = GetComposition()->XPOffsetInTextNode();
+      start = GetComposition()->ClampedStartOffsetInTextNode();
     } else {
       uint32_t end = 0;
       nsContentUtils::GetSelectionInTextControl(&SelectionRef(), GetRoot(),
@@ -453,7 +454,8 @@ Result<EditActionResult, nsresult> TextEditor::HandleInsertText(
     }
     Result<InsertTextResult, nsresult> insertTextResult =
         InsertTextWithTransaction(insertionString, compositionStartPoint,
-                                  InsertTextTo::ExistingTextNodeIfAvailable);
+                                  InsertTextTo::ExistingTextNodeIfAvailable,
+                                  aPurpose);
     if (MOZ_UNLIKELY(insertTextResult.isErr())) {
       NS_WARNING("EditorBase::InsertTextWithTransaction() failed");
       return insertTextResult.propagateErr();
@@ -474,7 +476,8 @@ Result<EditActionResult, nsresult> TextEditor::HandleInsertText(
 
     Result<InsertTextResult, nsresult> insertTextResult =
         InsertTextWithTransaction(insertionString, atStartOfSelection,
-                                  InsertTextTo::ExistingTextNodeIfAvailable);
+                                  InsertTextTo::ExistingTextNodeIfAvailable,
+                                  aPurpose);
     if (MOZ_UNLIKELY(insertTextResult.isErr())) {
       NS_WARNING("EditorBase::InsertTextWithTransaction() failed");
       return insertTextResult.propagateErr();

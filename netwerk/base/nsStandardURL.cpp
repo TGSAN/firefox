@@ -1073,7 +1073,6 @@ nsresult nsStandardURL::ReadSegment(nsIBinaryInputStream* stream,
 nsresult nsStandardURL::WriteSegment(nsIBinaryOutputStream* stream,
                                      const URLSegment& seg) {
   nsresult rv;
-
   rv = stream->Write32(seg.mPos);
   if (NS_FAILED(rv)) {
     return rv;
@@ -1524,8 +1523,9 @@ nsresult nsStandardURL::SetScheme(const nsACString& input) {
   } else if (Scheme() == "https"_ns || Scheme() == "wss"_ns) {
     mDefaultPort = 443;
   }
-  if (mPort == mDefaultPort) {
-    MOZ_ALWAYS_SUCCEEDS(SetPort(-1));
+  if (mPort == mDefaultPort && mAuthority.mLen >= 0) {
+    nsresult rv = SetPort(-1);
+    NS_ENSURE_SUCCESS(rv, rv);
   }
 
   return NS_OK;
@@ -1999,6 +1999,10 @@ nsresult nsStandardURL::SetPort(int32_t port) {
     NS_WARNING("cannot set port on no-auth url");
     return NS_ERROR_UNEXPECTED;
   }
+  if (mAuthority.mLen < 0) {
+    NS_WARNING("uninitialized");
+    return NS_ERROR_NOT_INITIALIZED;
+  }
   if (mAuthority.mLen == 0) {
     // If the URL doesn't have a hostname then setting the port to
     // -1 is a no-op. But setting it to anything else should
@@ -2140,13 +2144,6 @@ nsresult nsStandardURL::EqualsInternal(
     return NS_OK;
   }
 
-  // First, check whether one URIs is an nsIFileURL while the other
-  // is not.  If that's the case, they're different.
-  if (mSupportsFileURL != other->mSupportsFileURL) {
-    *result = false;
-    return NS_OK;
-  }
-
   // Next check parts of a URI that, if different, automatically make the
   // URIs different
   if (!SegmentIs(mScheme, other->mSpec.get(), other->mScheme) ||
@@ -2169,57 +2166,12 @@ nsresult nsStandardURL::EqualsInternal(
     return NS_OK;
   }
 
-  // Then check for exact identity of URIs.  If we have it, they're equal
-  if (SegmentIs(mDirectory, other->mSpec.get(), other->mDirectory) &&
-      SegmentIs(mBasename, other->mSpec.get(), other->mBasename) &&
-      SegmentIs(mExtension, other->mSpec.get(), other->mExtension)) {
-    *result = true;
-    return NS_OK;
-  }
-
-  // At this point, the URIs are not identical, but they only differ in the
-  // directory/filename/extension.  If these are file URLs, then get the
-  // corresponding file objects and compare those, since two filenames that
-  // differ, eg, only in case could still be equal.
-  if (mSupportsFileURL) {
-    // Assume not equal for failure cases... but failures in GetFile are
-    // really failures, more or less, so propagate them to caller.
-    *result = false;
-
-    rv = EnsureFile();
-    nsresult rv2 = other->EnsureFile();
-
-    // Special case for resource:// urls that don't resolve to files,
-    // and for moz-extension://UUID/_generated_background_page.html
-    // because it doesn't resolve to a file (instead it resolves to a data: URI,
-    // see ExtensionProtocolHandler::ResolveSpecialCases, see Bug 1926106).
-    if (rv == NS_ERROR_NO_INTERFACE || rv2 == NS_ERROR_NO_INTERFACE) {
-      return NS_OK;
-    }
-
-    if (NS_FAILED(rv)) {
-      LOG(("nsStandardURL::Equals [this=%p spec=%s] failed to ensure file",
-           this, mSpec.get()));
-      return rv;
-    }
-    NS_ASSERTION(mFile, "EnsureFile() lied!");
-
-    rv = rv2;
-    if (NS_FAILED(rv)) {
-      LOG(
-          ("nsStandardURL::Equals [other=%p spec=%s] other failed to ensure "
-           "file",
-           other.get(), other->mSpec.get()));
-      return rv;
-    }
-    NS_ASSERTION(other->mFile, "EnsureFile() lied!");
-    return mFile->Equals(other->mFile, result);
-  }
-
-  // The URLs are not identical, and they do not correspond to the
-  // same file, so they are different.
-  *result = false;
-
+  // Check for exact identity of URIs. file:/// URIs (and friends) are compared
+  // textually in a case-sensitive manner, even on case-insensitive OSes, and no
+  // path resolutions / expansion / symlink-following is done.
+  *result = SegmentIs(mDirectory, other->mSpec.get(), other->mDirectory) &&
+            SegmentIs(mBasename, other->mSpec.get(), other->mBasename) &&
+            SegmentIs(mExtension, other->mSpec.get(), other->mExtension);
   return NS_OK;
 }
 
@@ -3120,13 +3072,12 @@ nsresult nsStandardURL::SetFileExtensionInternal(const nsACString& input) {
 // nsStandardURL::nsIFileURL
 //----------------------------------------------------------------------------
 
-nsresult nsStandardURL::EnsureFile() {
+nsresult nsStandardURL::ResolveFile(nsIFile** aResult) {
   MOZ_ASSERT(mSupportsFileURL,
-             "EnsureFile() called on a URL that doesn't support files!");
+             "ResolveFile() called on a URL that doesn't support files!");
 
   if (mFile) {
-    // Nothing to do
-    return NS_OK;
+    return mFile->Clone(aResult);
   }
 
   // Parse the spec if we don't have a cached result
@@ -3140,7 +3091,7 @@ nsresult nsStandardURL::EnsureFile() {
     return NS_ERROR_FAILURE;
   }
 
-  return net_GetFileFromURLSpec(mSpec, getter_AddRefs(mFile));
+  return net_GetFileFromURLSpec(mSpec, aResult);
 }
 
 NS_IMETHODIMP
@@ -3148,23 +3099,19 @@ nsStandardURL::GetFile(nsIFile** result) {
   MOZ_ASSERT(mSupportsFileURL,
              "GetFile() called on a URL that doesn't support files!");
 
-  nsresult rv = EnsureFile();
+  nsCOMPtr<nsIFile> file;
+  nsresult rv = ResolveFile(getter_AddRefs(file));
   if (NS_FAILED(rv)) {
     return rv;
   }
 
   if (LOG_ENABLED()) {
     LOG(("nsStandardURL::GetFile [this=%p spec=%s resulting_path=%s]\n", this,
-         mSpec.get(), mFile->HumanReadablePath().get()));
+         mSpec.get(), file->HumanReadablePath().get()));
   }
 
-  // clone the file, so the caller can modify it.
-  // XXX nsIFileURL.idl specifies that the consumer must _not_ modify the
-  // nsIFile returned from this method; but it seems that some folks do
-  // (see bug 161921). until we can be sure that all the consumers are
-  // behaving themselves, we'll stay on the safe side and clone the file.
-  // see bug 212724 about fixing the consumers.
-  return mFile->Clone(result);
+  file.forget(result);
+  return NS_OK;
 }
 
 nsresult nsStandardURL::SetFile(nsIFile* file) {
@@ -3455,6 +3402,17 @@ nsresult nsStandardURL::ReadPrivate(nsIObjectInputStream* stream) {
       nsDependentCSubstring(mSpec, mScheme.mLen, 3).EqualsLiteral("://"),
       NS_ERROR_MALFORMED_URI);
 
+  NS_ENSURE_TRUE(CheckSegmentInvariants(), NS_ERROR_MALFORMED_URI);
+
+  if (StaticPrefs::network_ipc_reparse_deserialized_uri() &&
+      XRE_IsParentProcess()) {
+    nsAutoCString spec(mSpec);
+    rv = SetSpecInternal(spec);
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+  }
+
   rv = CheckIfHostIsAscii();
   if (NS_FAILED(rv)) {
     return rv;
@@ -3644,6 +3602,53 @@ void nsStandardURL::Serialize(URIParams& aParams) {
   aParams = params;
 }
 
+bool nsStandardURL::CheckSegmentInvariants() const {
+  NS_ENSURE_TRUE(mPath.mLen != -1 && mSpec.CharAt(mPath.mPos) == '/', false);
+  NS_ENSURE_TRUE(mPath.mPos == mFilepath.mPos, false);
+  NS_ENSURE_TRUE(mQuery.mLen == -1 || (mQuery.mPos > mPath.mPos &&
+                                       mSpec.CharAt(mQuery.mPos - 1) == '?'),
+                 false);
+  NS_ENSURE_TRUE(mRef.mLen == -1 || (mRef.mPos > mPath.mPos &&
+                                     mSpec.CharAt(mRef.mPos - 1) == '#'),
+                 false);
+  NS_ENSURE_TRUE(mQuery.mLen == -1 || mRef.mLen == -1 ||
+                     mQuery.mPos + mQuery.mLen < mRef.mPos,
+                 false);
+
+  // mDirectory, mBasename, mExtension must be sub-ranges of mFilepath,
+  // which must be a sub-range of mPath.
+  auto isSubSegment = [](const URLSegment& inner, const URLSegment& outer) {
+    if (inner.mLen == -1) return true;
+    if (outer.mLen == -1) return false;
+    return inner.mPos >= outer.mPos &&
+           inner.mPos + inner.mLen <= outer.mPos + outer.mLen;
+  };
+  NS_ENSURE_TRUE(isSubSegment(mFilepath, mPath), false);
+  NS_ENSURE_TRUE(isSubSegment(mDirectory, mFilepath), false);
+  NS_ENSURE_TRUE(isSubSegment(mBasename, mFilepath), false);
+  NS_ENSURE_TRUE(isSubSegment(mExtension, mFilepath), false);
+  NS_ENSURE_TRUE(isSubSegment(mHost, mAuthority), false);
+  NS_ENSURE_TRUE(isSubSegment(mUsername, mAuthority), false);
+  NS_ENSURE_TRUE(isSubSegment(mPassword, mAuthority), false);
+  NS_ENSURE_TRUE(isSubSegment(mQuery, mPath), false);
+  NS_ENSURE_TRUE(isSubSegment(mRef, mPath), false);
+
+  // mPath must immediately follow mAuthority. If mAuthority is absent, that is
+  // only valid for URLTYPE_NO_AUTHORITY (e.g. file: URLs parsed without an
+  // authority component); for all other URL types a missing authority while
+  // mPath is present indicates a malformed or crafted URL.
+  if (mPath.mLen >= 0) {
+    if (mAuthority.mLen >= 0) {
+      NS_ENSURE_TRUE(mPath.mPos == mAuthority.mPos + mAuthority.mLen, false);
+    } else {
+      NS_ENSURE_TRUE(mURLType == URLTYPE_NO_AUTHORITY, false);
+    }
+  }
+
+  NS_ENSURE_TRUE(mAuthority.mLen >= 0 || mPort == -1, false);
+  return true;
+}
+
 bool nsStandardURL::Deserialize(const URIParams& aParams) {
   MOZ_ASSERT(mDisplayHost.IsEmpty(), "Shouldn't have cached unicode host");
   MOZ_ASSERT(!mFile, "Shouldn't have cached file");
@@ -3704,38 +3709,17 @@ bool nsStandardURL::Deserialize(const URIParams& aParams) {
   NS_ENSURE_TRUE(
       nsDependentCSubstring(mSpec, mScheme.mLen, 3).EqualsLiteral("://"),
       false);
-  NS_ENSURE_TRUE(mPath.mLen != -1 && mSpec.CharAt(mPath.mPos) == '/', false);
-  NS_ENSURE_TRUE(mPath.mPos == mFilepath.mPos, false);
-  NS_ENSURE_TRUE(mQuery.mLen == -1 ||
-                     (mQuery.mPos > 0 && mSpec.CharAt(mQuery.mPos - 1) == '?'),
-                 false);
-  NS_ENSURE_TRUE(
-      mRef.mLen == -1 || (mRef.mPos > 0 && mSpec.CharAt(mRef.mPos - 1) == '#'),
-      false);
-
-  // mDirectory, mBasename, mExtension must be sub-ranges of mFilepath,
-  // which must be a sub-range of mPath.
-  auto isSubSegment = [](const URLSegment& inner, const URLSegment& outer) {
-    if (inner.mLen == -1) return true;
-    return inner.mPos >= outer.mPos &&
-           inner.mPos + inner.mLen <= outer.mPos + outer.mLen;
-  };
-  NS_ENSURE_TRUE(isSubSegment(mFilepath, mPath), false);
-  NS_ENSURE_TRUE(isSubSegment(mDirectory, mFilepath), false);
-  NS_ENSURE_TRUE(isSubSegment(mBasename, mFilepath), false);
-  NS_ENSURE_TRUE(isSubSegment(mExtension, mFilepath), false);
-  NS_ENSURE_TRUE(isSubSegment(mHost, mAuthority), false);
-  NS_ENSURE_TRUE(isSubSegment(mUsername, mAuthority), false);
-  NS_ENSURE_TRUE(isSubSegment(mPassword, mAuthority), false);
-  NS_ENSURE_TRUE(isSubSegment(mQuery, mPath), false);
-  NS_ENSURE_TRUE(isSubSegment(mRef, mPath), false);
-
-  if (mAuthority.mLen >= 0 && mPath.mLen >= 0) {
-    NS_ENSURE_TRUE(mPath.mPos == mAuthority.mPos + mAuthority.mLen, false);
-  }
+  NS_ENSURE_TRUE(CheckSegmentInvariants(), false);
 
   if (!IsValid()) {
     return false;
+  }
+
+  if (StaticPrefs::network_ipc_reparse_deserialized_uri() &&
+      XRE_IsParentProcess()) {
+    if (NS_FAILED(SetSpecInternal(params.spec()))) {
+      return false;
+    }
   }
 
   nsresult rv = CheckIfHostIsAscii();

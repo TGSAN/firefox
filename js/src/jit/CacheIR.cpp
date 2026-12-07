@@ -1167,8 +1167,11 @@ static bool CanAttachDOMCall(JSContext* cx, JSJitInfo::OpType type,
   }
 
   // Ion codegen expects DOM_OBJECT_SLOT to be a fixed slot in LoadDOMPrivate.
-  if (obj->is<NativeObject>()) {
-    MOZ_RELEASE_ASSERT(obj->as<NativeObject>().numFixedSlots() > 0);
+  // This check could be a release assertion but unfortunately that causes
+  // crashes on buggy Raptor Lake CPUs. See bug 2039575.
+  if (obj->is<NativeObject>() && obj->as<NativeObject>().numFixedSlots() == 0) {
+    MOZ_ASSERT_UNREACHABLE("DOM NativeObject without fixed slots");
+    return false;
   }
 
   // Tell the analysis the |DOMInstanceClassHasProtoAtDepth| hook can't GC.
@@ -4485,7 +4488,9 @@ AttachDecision SetPropIRGenerator::tryAttachNativeSetSlot(HandleObject obj,
   maybeEmitIdGuard(id);
 
   NativeObject* nobj = &obj->as<NativeObject>();
-  if (!IsGlobalLexicalSetGName(JSOp(*pc_), nobj, *prop)) {
+  if (IsGlobalLexicalSetGName(JSOp(*pc_), nobj, *prop)) {
+    writer.guardSpecificObject(objId, nobj);
+  } else {
     // If the object has an ObjectFuse, we can only optimize for this specific
     // object so we have to emit GuardSpecificObject. We don't need to do this
     // for the global object because there's only one object with that shape.
@@ -6339,7 +6344,9 @@ ObjOperandId InlinableNativeIRGenerator::emitLoadArgsArray() {
   MOZ_ASSERT(!hasBoundArguments());
 
   if (flags_.getArgFormat() == CallFlags::Spread) {
-    return writer.loadSpreadArgs();
+    ObjOperandId result = writer.loadSpreadArgs();
+    writer.guardArrayIsPacked(result);
+    return result;
   }
 
   MOZ_ASSERT(flags_.getArgFormat() == CallFlags::FunApplyArray);
@@ -7216,16 +7223,16 @@ AttachDecision InlinableNativeIRGenerator::tryAttachUnsafeGetReservedSlot(
 
   switch (native) {
     case InlinableNative::IntrinsicUnsafeGetReservedSlot:
-      writer.loadFixedSlotResult(objId, offset);
+      writer.loadReservedFixedSlotResult(objId, offset);
       break;
     case InlinableNative::IntrinsicUnsafeGetObjectFromReservedSlot:
-      writer.loadFixedSlotTypedResult(objId, offset, ValueType::Object);
+      writer.loadReservedFixedSlotTypedResult(objId, offset, ValueType::Object);
       break;
     case InlinableNative::IntrinsicUnsafeGetInt32FromReservedSlot:
-      writer.loadFixedSlotTypedResult(objId, offset, ValueType::Int32);
+      writer.loadReservedFixedSlotTypedResult(objId, offset, ValueType::Int32);
       break;
     case InlinableNative::IntrinsicUnsafeGetStringFromReservedSlot:
-      writer.loadFixedSlotTypedResult(objId, offset, ValueType::String);
+      writer.loadReservedFixedSlotTypedResult(objId, offset, ValueType::String);
       break;
     default:
       MOZ_CRASH("unexpected native");
@@ -8148,6 +8155,12 @@ AttachDecision InlinableNativeIRGenerator::tryAttachStringSplitString() {
   MOZ_ASSERT(argsLength() == 2);
   MOZ_ASSERT(arg(0).isString());
   MOZ_ASSERT(arg(1).isString());
+
+  // Ensure Array is resolved on the global object for MStringSplit in Ion.
+  if (!GlobalObject::getArrayShapeWithDefaultProto(cx_)) {
+    cx_->recoverFromResourceExhaustion();
+    return AttachDecision::NoAction;
+  }
 
   // Initialize the input operand.
   initializeInputOperand();
@@ -10972,8 +10985,8 @@ AttachDecision InlinableNativeIRGenerator::tryAttachDateGetTime() {
   ObjOperandId objId = writer.guardToObject(thisValId);
   emitOptimisticClassGuard(objId, &thisval_.toObject(), GuardClassKind::Date);
 
-  writer.loadFixedSlotTypedResult(objId, DateObject::offsetOfUTCTimeSlot(),
-                                  ValueType::Double);
+  writer.loadReservedFixedSlotTypedResult(
+      objId, DateObject::offsetOfUTCTimeSlot(), ValueType::Double);
 
   trackAttached("DateGetTime");
   return AttachDecision::Attach;

@@ -29,6 +29,8 @@
 #include "mozilla/TimeStamp.h"
 
 #include "nsPrintfCString.h"
+#include "nsSystemInfo.h"
+#include "prsystem.h"
 #include "nsThreadUtils.h"
 #include "nsThread.h"
 #include "jsfriendapi.h"
@@ -40,6 +42,10 @@
 
 #ifdef MOZ_BACKGROUNDTASKS
 #  include "mozilla/BackgroundTasks.h"
+#endif
+
+#if defined(XP_LINUX) && !defined(ANDROID)
+#  include "mozilla/widget/LSBUtils.h"
 #endif
 
 #if defined(XP_WIN)
@@ -106,6 +112,7 @@
 #ifdef XP_WIN
 #  include <filesystem>
 #endif
+#include <fmt/format.h>
 #include <fstream>
 #include <optional>
 
@@ -243,6 +250,10 @@ static bool showOSCrashReporter = false;
 static time_t lastCrashTime = 0;
 // The pathname of a file to store the crash time in
 static XP_CHAR lastCrashTimeFilename[XP_PATH_MAX] = {0};
+// The UUID to use for the CrashEventID if a main process crash occurs.
+// We should not generate a UUID in the crash handler because GenerateUUID is
+// not async-signal-safe without rewriting the logic. See bug 2081887.
+static nsID mainProcessCrashEventID;
 
 #if defined(MOZ_WIDGET_ANDROID)
 // on Android 4.2 and above there is a user serial number associated
@@ -1295,6 +1306,115 @@ static bool LaunchCrashHandlerService(const XP_CHAR* aProgramPath,
 
 #endif
 
+nsresult RecordPlatformAnnotations() {
+  if (!GetEnabled()) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
+
+  // CPU architecture values corresponding to `system_info.cpu_arch` values in
+  // https://github.com/rust-minidump/rust-minidump/blob/main/minidump-processor/json-schema.md,
+  // which is the format expected by Socorro.
+  MOZ_TRY(RecordAnnotationCString(Annotation::CPUArchitecture,
+#if defined(__i386__) || defined(_M_IX86)
+                                  "x86"
+#elif defined(__x86_64__) || defined(_M_X64)
+                                  "amd64"
+#elif defined(__powerpc__) || defined(__POWERPC__) || defined(__ppc__) || \
+    defined(__PPC__)
+                                  "ppc"
+#elif defined(__powerpc64__) || defined(__PPC64__) || defined(__ppc64__)
+                                  "ppc64"
+#elif defined(__sparc__) || defined(__sparc)
+                                  "sparc"
+#elif defined(__arm__)
+                                  "arm"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                                  "arm64"
+#else
+                                  "unknown"
+#endif
+                                  ));
+
+  // OS values corresponding to `system_info.os` values in
+  // https://github.com/rust-minidump/rust-minidump/blob/main/minidump-processor/json-schema.md,
+  // which is the format expected by Socorro.
+  MOZ_TRY(RecordAnnotationCString(Annotation::OS,
+#if defined(XP_WIN)
+                                  "Windows NT"
+#elif defined(XP_MACOSX)
+                                  "Mac OS X"
+#elif defined(ANDROID)
+                                  "Android"
+#elif defined(XP_IOS)
+                                  "iOS"
+#elif defined(XP_LINUX)
+                                  "Linux"
+#elif defined(XP_SOLARIS)
+                                  "Solaris"
+#else
+                                  "Unknown"
+#endif
+                                  ));
+
+  // These values are read straight from NSPR and LSBUtils rather than through
+  // @mozilla.org/system-info;1, so that recording them neither instantiates
+  // that service nor requires XPCOM to be initialized.
+#if !defined(ANDROID)
+  // nsSystemInfo reports the Android SDK version rather than the release here,
+  // and lib-crash records OSVersion for Android itself.
+  char sysRelease[SYS_INFO_BUFFER_LENGTH];
+  if (PR_GetSystemInfo(PR_SI_RELEASE, sysRelease, sizeof(sysRelease)) ==
+      PR_SUCCESS) {
+    nsAutoCString osVersion(sysRelease);
+    char sysBuild[SYS_INFO_BUFFER_LENGTH];
+    if (PR_GetSystemInfo(PR_SI_RELEASE_BUILD, sysBuild, sizeof(sysBuild)) ==
+        PR_SUCCESS) {
+      osVersion.Append(
+#  if defined(XP_WIN)
+          '.'
+#  else
+          ' '
+#  endif
+      );
+      osVersion.Append(sysBuild);
+    }
+    MOZ_TRY(RecordAnnotationNSCString(Annotation::OSVersion, osVersion));
+  }
+#endif
+
+#if defined(XP_LINUX) && !defined(ANDROID)
+  nsAutoCString dist, desc, release, codename;
+  if (widget::lsb::GetLSBRelease(dist, desc, release, codename)) {
+    MOZ_TRY(RecordAnnotationNSCString(Annotation::LinuxLSBDescription, desc));
+  }
+#endif
+
+  return NS_OK;
+}
+
+static nsresult RecordCPUInfoAnnotation() {
+  // Run in a background task so we don't block the main thread with
+  // CollectProcessInfo().
+  return NS_DispatchBackgroundTask(
+      NS_NewRunnableFunction("CPUInfoAnnotation", [] {
+        ProcessInfo procinfo = {};
+        if (NS_SUCCEEDED(CollectProcessInfo(procinfo))) {
+          nsCString cpuInfo(fmt::format("family {} model {} stepping {}",
+                                        procinfo.cpuFamily, procinfo.cpuModel,
+                                        procinfo.cpuStepping));
+          RecordAnnotationNSCString(Annotation::CPUInfo, std::move(cpuInfo));
+        }
+      }));
+}
+
+nsresult RecordXPCOMPlatformAnnotations() {
+  if (!GetEnabled()) {
+    return NS_ERROR_NOT_INITIALIZED;
+  }
+
+  return RecordCPUInfoAnnotation();
+}
+
 static void WriteAnnotations(AnnotationWriter& aWriter,
                              const AnnotationTable& aAnnotations) {
   for (auto key : MakeEnumeratedRange(Annotation::Count)) {
@@ -1309,42 +1429,44 @@ static void WriteSynthesizedAnnotations(AnnotationWriter& aWriter) {
   AnnotateMemoryStatus(aWriter);
 }
 
+// WARNING: This function is called from within the exception handler, and must
+// not do things that are unsafe from an exception handler (like allocating
+// memory).
 static void WriteAnnotationsForMainProcessCrash(PlatformWriter& pw,
                                                 const phc::AddrInfo* addrInfo,
                                                 time_t crashTime) {
   JSONAnnotationWriter writer(pw);
 
   for (auto key : MakeEnumeratedRange(Annotation::Count)) {
-    AnnotationContents contents = {};
+    uint32_t contents = 0;
+    size_t len = 0;
     size_t address =
-        mozannotation_get_contents(static_cast<uint32_t>(key), &contents);
+        mozannotation_get_contents(static_cast<uint32_t>(key), &contents, &len);
     if (address != 0) {
       switch (TypeOfAnnotation(key)) {
         case AnnotationType::String:
-          switch (contents.tag) {
-            case AnnotationContents::Tag::NSCStringPointer: {
+          switch (contents) {
+            case ANNOTATION_CONTENTS_NSCSTRINGPOINTER: {
               const nsCString* string =
                   reinterpret_cast<const nsCString*>(address);
               writer.Write(key, string->Data(), string->Length());
             } break;
-            case AnnotationContents::Tag::CStringPointer:
+            case ANNOTATION_CONTENTS_CSTRINGPOINTER:
               address = *(reinterpret_cast<size_t*>(address));
               if (address == 0) {
                 break;
               }
               // FALLTHROUGH
-            case AnnotationContents::Tag::CString: {
+            case ANNOTATION_CONTENTS_CSTRING: {
               writer.Write(key, reinterpret_cast<const char*>(address));
             } break;
-            case AnnotationContents::Tag::ByteBuffer:
-              writer.Write(key, reinterpret_cast<const char*>(address),
-                           static_cast<size_t>(contents.byte_buffer._0));
+            case ANNOTATION_CONTENTS_BYTEBUFFER:
+              writer.Write(key, reinterpret_cast<const char*>(address), len);
               break;
-            case AnnotationContents::Tag::OwnedByteBuffer:
-              writer.Write(key, reinterpret_cast<const char*>(address),
-                           static_cast<size_t>(contents.owned_byte_buffer._0));
+            case ANNOTATION_CONTENTS_OWNEDBYTEBUFFER:
+              writer.Write(key, reinterpret_cast<const char*>(address), len);
               break;
-            case AnnotationContents::Tag::Empty:
+            case ANNOTATION_CONTENTS_EMPTY:
               break;
           }
           break;
@@ -1371,9 +1493,12 @@ static void WriteAnnotationsForMainProcessCrash(PlatformWriter& pw,
 
   WriteSynthesizedAnnotations(writer);
   writer.Write(Annotation::CrashTime, uint64_t(crashTime));
-  // Add a unique identifier for this crash event.
+  // Add a unique identifier for this main process crash event (generated in
+  // SetExceptionHandler). We cannot have reached this point of the exception
+  // handler without this value having already been set (and in the worst-case
+  // scenario, it will be the nil UUID from static zero-initialization).
   {
-    NSID_TrimBracketsASCII uuidString(nsID::GenerateUUID());
+    NSID_TrimBracketsASCII uuidString(mainProcessCrashEventID);
     writer.Write(Annotation::CrashEventID, uuidString.Data(),
                  uuidString.Length());
   }
@@ -1952,6 +2077,14 @@ nsresult SetExceptionHandler(nsIFile* aXREDirectory, bool force /*=false*/) {
   // Pre-load psapi.dll to prevent it from being loaded during exception
   // handling.
   ::LoadLibraryW(L"psapi.dll");
+
+  // Pre-load verifier.dll for the same reason: when MiniDumpWithHandleData is
+  // set, dbgcore loads it mid-dump (Win32LiveSystemProvider) to enumerate
+  // handle operations. Because MiniDumpWriteDump has already suspended every
+  // other thread, that LoadLibrary deadlocks in LdrpDrainWorkQueue waiting on
+  // the loader worker threads it just suspended, wedging the crashing process
+  // (bug 1760099). Loading it now turns the mid-dump load into a refcount bump.
+  ::LoadLibraryW(L"verifier.dll");
 #endif  // XP_WIN
 
 #ifdef MOZ_WIDGET_ANDROID
@@ -1966,6 +2099,9 @@ nsresult SetExceptionHandler(nsIFile* aXREDirectory, bool force /*=false*/) {
   dumpSafetyLock = new Mutex("dumpSafetyLock");
   MutexAutoLock lock(*dumpSafetyLock);
   isSafeToDump = true;
+
+  // Set the CrashEventID to use in the event of a main process crash
+  mainProcessCrashEventID = nsID::GenerateUUID();
 
   // now set the exception handler
 #ifdef XP_LINUX
@@ -2521,7 +2657,7 @@ void MergeCrashAnnotations(AnnotationTable& aDst, const AnnotationTable& aSrc) {
   }
 }
 
-// Adds crash time, uptime and memory report annotations
+// Adds crash time, uptime, and last interaction duration annotations
 static void AddCommonAnnotations(AnnotationTable& aAnnotations) {
   const time_t crashTime = time(nullptr);
   nsAutoCString crashTimeStr;
@@ -3111,11 +3247,10 @@ bool WriteExtraFile(const nsAString& id, const AnnotationTable& annotations) {
 }
 
 template <typename T>
-static bool IsFixedSizeAnnotation(AnnotationContents& contents) {
-  return ((contents.tag == AnnotationContents::Tag::ByteBuffer) &&
-          (contents.byte_buffer._0 == sizeof(T))) ||
-         ((contents.tag == AnnotationContents::Tag::OwnedByteBuffer) &&
-          (contents.owned_byte_buffer._0 == sizeof(T)));
+static bool IsFixedSizeAnnotation(uint32_t contents, size_t len) {
+  return ((contents == ANNOTATION_CONTENTS_BYTEBUFFER) && (len == sizeof(T))) ||
+         ((contents == ANNOTATION_CONTENTS_OWNEDBYTEBUFFER) &&
+          (len == sizeof(T)));
 }
 
 // This adds annotations that were populated in the main process but are not
@@ -3124,57 +3259,56 @@ static bool IsFixedSizeAnnotation(AnnotationContents& contents) {
 // uptime, etc...
 static void AddSharedAnnotations(AnnotationTable& aAnnotations) {
   for (auto key : MakeEnumeratedRange(Annotation::Count)) {
-    AnnotationContents contents = {};
+    uint32_t contents = 0;
+    size_t len = 0;
     nsAutoCString value;
     size_t address =
-        mozannotation_get_contents(static_cast<uint32_t>(key), &contents);
+        mozannotation_get_contents(static_cast<uint32_t>(key), &contents, &len);
 
     if (address) {
       switch (TypeOfAnnotation(key)) {
         case AnnotationType::String:
-          switch (contents.tag) {
-            case AnnotationContents::Tag::Empty:
+          switch (contents) {
+            case ANNOTATION_CONTENTS_EMPTY:
               break;
-            case AnnotationContents::Tag::CStringPointer:
+            case ANNOTATION_CONTENTS_CSTRINGPOINTER:
               address = *reinterpret_cast<size_t*>(address);
               if (address == 0) {
                 break;
               }
               // FALLTHROUGH
-            case AnnotationContents::Tag::CString:
+            case ANNOTATION_CONTENTS_CSTRING:
               value.Assign(reinterpret_cast<const char*>(address));
               break;
-            case AnnotationContents::Tag::NSCStringPointer:
+            case ANNOTATION_CONTENTS_NSCSTRINGPOINTER:
               value.Assign(*reinterpret_cast<nsCString*>(address));
               break;
-            case AnnotationContents::Tag::ByteBuffer:
-              value.Assign(reinterpret_cast<const char*>(address),
-                           contents.byte_buffer._0);
+            case ANNOTATION_CONTENTS_BYTEBUFFER:
+              value.Assign(reinterpret_cast<const char*>(address), len);
               break;
-            case AnnotationContents::Tag::OwnedByteBuffer:
-              value.Assign(reinterpret_cast<const char*>(address),
-                           contents.owned_byte_buffer._0);
+            case ANNOTATION_CONTENTS_OWNEDBYTEBUFFER:
+              value.Assign(reinterpret_cast<const char*>(address), len);
               break;
           }
 
           break;
         case AnnotationType::Boolean:
-          if (IsFixedSizeAnnotation<bool>(contents)) {
+          if (IsFixedSizeAnnotation<bool>(contents, len)) {
             value.Assign(*reinterpret_cast<const bool*>(address) ? "1" : "0");
           }
           break;
         case AnnotationType::U32:
-          if (IsFixedSizeAnnotation<uint32_t>(contents)) {
+          if (IsFixedSizeAnnotation<uint32_t>(contents, len)) {
             value.AppendInt(*reinterpret_cast<const uint32_t*>(address));
           }
           break;
         case AnnotationType::U64:
-          if (IsFixedSizeAnnotation<uint64_t>(contents)) {
+          if (IsFixedSizeAnnotation<uint64_t>(contents, len)) {
             value.AppendInt(*reinterpret_cast<const uint64_t*>(address));
           }
           break;
         case AnnotationType::USize:
-          if (IsFixedSizeAnnotation<size_t>(contents)) {
+          if (IsFixedSizeAnnotation<size_t>(contents, len)) {
 #ifdef XP_MACOSX
             // macOS defines size_t as unsigned long, which causes ambiguity
             // when it comes to function overload, use a 64-bit integer instead

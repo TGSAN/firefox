@@ -315,6 +315,8 @@ class HTMLCanvasElement final : public nsGenericHTMLElement,
 
   CSSIntSize GetWidthHeight() override;
 
+  bool CanCreateContext() const override { return !mOffscreenCanvas; }
+
   virtual already_AddRefed<nsICanvasRenderingContextInternal> CreateContext(
       CanvasContextType aContextType) override;
 
@@ -430,7 +432,7 @@ class HTMLCanvasPrintState final : public nsWrapperCache {
   virtual JSObject* WrapObject(JSContext* cx,
                                JS::Handle<JSObject*> aGivenProto) override;
 
-  HTMLCanvasElement* GetParentObject() { return mCanvas; }
+  HTMLCanvasElement* GetParentObject();
 
  private:
   ~HTMLCanvasPrintState();

@@ -50,6 +50,7 @@ export let RemotePageAccessManager = {
         "security.certerror.hideAddException",
         "security.certerrors.felt-privacy-v1",
         "browser.ipProtection.userEnabled",
+        "browser.netError.illustration.enabled",
       ],
       RPMGetIntPref: [
         "security.dialog_enable_delay",
@@ -80,7 +81,7 @@ export let RemotePageAccessManager = {
     "about:pdf": {
       RPMCanSetDefaultPDFHandler: ["*"],
       RPMGetBoolPref: ["browser.aboutpdf.promo.dismissed"],
-      RPMOpenPDFFile: ["*"],
+      RPMPickPDFFile: ["*"],
       RPMSetDefaultPDFHandler: ["*"],
       RPMSetPref: ["browser.aboutpdf.promo.dismissed"],
     },
@@ -128,6 +129,7 @@ export let RemotePageAccessManager = {
         "security.certerror.hideAddException",
         "security.certerrors.felt-privacy-v1",
         "browser.ipProtection.userEnabled",
+        "browser.netError.illustration.enabled",
       ],
       RPMGetHostForDisplay: ["*"],
       RPMGetInnermostAsciiHost: ["*"],

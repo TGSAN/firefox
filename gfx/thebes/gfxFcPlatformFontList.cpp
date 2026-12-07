@@ -7,6 +7,7 @@
 #include "gfxFcPlatformFontList.h"
 #include "gfxFont.h"
 #include "gfxFT2Utils.h"
+#include "gfxOTSUtils.h"
 #include "gfxPlatform.h"
 #include "nsPresContext.h"
 #include "mozilla/dom/ContentChild.h"
@@ -86,6 +87,59 @@ static const FcChar8* ToFcChar8Ptr(const char* aStr) {
 
 static const char* ToCharPtr(const FcChar8* aStr) {
   return reinterpret_cast<const char*>(aStr);
+}
+
+// Detect fontconfig 2.18 regression in FcNameUnparse, see bug 2051021 and
+// https://gitlab.freedesktop.org/fontconfig/fontconfig/-/merge_requests/544
+static bool FontconfigUnparseOmitsStringEscapes() {
+  static const bool sBroken = [] {
+    RefPtr<FcPattern> pat = dont_AddRef(FcPatternCreate());
+    FcPatternAddString(pat, FC_FAMILY, ToFcChar8Ptr("a-b"));
+    FcChar8* s = FcNameUnparse(pat);
+    bool broken = s && !strchr(ToCharPtr(s), '\\');
+    if (s) {
+      free(s);
+    }
+    return broken;
+  }();
+  return sBroken;
+}
+
+static already_AddRefed<FcPattern> MaybeEscapeFamilyForBrokenUnparse(
+    FcPattern* aPattern) {
+  if (!FontconfigUnparseOmitsStringEscapes()) {
+    return nullptr;
+  }
+  // These chars match the font family escape chars from fontconfig.
+  static const char kEscapeChars[] = "\\-:,";
+  AutoTArray<nsCString, 4> families;
+  bool needsEscaping = false;
+  FcChar8* value;
+  for (int i = 0;
+       FcPatternGetString(aPattern, FC_FAMILY, i, &value) == FcResultMatch;
+       ++i) {
+    nsAutoCString escaped;
+    for (const char* p = ToCharPtr(value); *p; ++p) {
+      if (strchr(kEscapeChars, *p)) {
+        escaped.Append('\\');
+        needsEscaping = true;
+      }
+      escaped.Append(*p);
+    }
+    families.AppendElement(escaped);
+  }
+  if (!needsEscaping) {
+    return nullptr;
+  }
+  RefPtr<FcPattern> dup = dont_AddRef(FcPatternDuplicate(aPattern));
+  if (!dup) {
+    return nullptr;
+  }
+  FcPatternDel(dup, FC_FAMILY);
+  for (const auto& family : families) {
+    FcPatternAddString(dup, FC_FAMILY, ToFcChar8Ptr(family.get()));
+  }
+  return dup.forget();
 }
 
 // canonical name ==> first en name or first name if no en name
@@ -405,8 +459,10 @@ gfxFontconfigFontEntry::~gfxFontconfigFontEntry() {
     // InitializeVarFuncs must have been called in order for mMMVar to be
     // non-null here, so we don't need to do it again.
     if (sDoneVar) {
+      // Scaled fonts may still be using the shared face.
       auto* ftFace = GetFTFace();
       MOZ_ASSERT(ftFace, "How did mMMVar get set without a face?");
+      AutoLockSharedFTFace lock(ftFace);
       (*sDoneVar)(ftFace->GetFace()->glyph->library, mMMVar);
     } else {
       free(mMMVar);
@@ -437,21 +493,16 @@ gfxFontconfigFontEntry::AutoHBFace gfxFontconfigFontEntry::GetHBFace() {
       index &= 0xFFFF;
       face = hb_face_create_from_file_or_fail((const char*)filename, index);
     } else {
-      // If we have an FT_Font with webfont user data attached, we can use
-      // hb_face_create to wrap that.
-      if (mFTFaceInitialized) {
-        if (const FTUserFontData* ufd = GetUserFontData()) {
-          if (ufd->FontData()) {
-            hb_blob_t* blob = hb_blob_create(
-                (const char*)ufd->FontData(), ufd->FontDataLength(),
-                HB_MEMORY_MODE_READONLY, nullptr, nullptr);
-            // Currently the face index is always zero, as we don't support
-            // collections as webfonts.
-            face = hb_face_create(blob, 0);
-            // Drop our blob reference; the face will hold on to it.
-            hb_blob_destroy(blob);
-          }
-        }
+      // If we have webfont user data, we can use hb_face_create to wrap that.
+      if (const auto* ufd = GetUserFontData()) {
+        hb_blob_t* blob =
+            hb_blob_create((const char*)ufd->Data(), ufd->Length(),
+                           HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+        // Currently the face index is always zero, as we don't support
+        // collections as webfonts.
+        face = hb_face_create(blob, 0);
+        // Drop our blob reference; the face will hold on to it.
+        hb_blob_destroy(blob);
       }
     }
     if (!face) {
@@ -484,7 +535,7 @@ gfxFontconfigFontEntry::AutoHBFace gfxFontconfigFontEntry::GetHBFace() {
 
 nsresult gfxFontconfigFontEntry::ReadCMAP(FontInfoData* aFontInfoData) {
   // attempt this once, if errors occur leave a blank cmap
-  if (mCharacterMap) {
+  if (HasCharacterMap()) {
     return NS_OK;
   }
 
@@ -523,13 +574,12 @@ nsresult gfxFontconfigFontEntry::ReadCMAP(FontInfoData* aFontInfoData) {
     } else {
       charmap = pfl->FindCharMap(charmap);
     }
-    mHasCmapTable = true;
   } else {
     // if error occurred, initialize to null cmap
     charmap = new gfxCharacterMap(0);
-    mHasCmapTable = false;
   }
   if (setCharMap) {
+    AutoWriteLock lock(mLock);
     if (mCharacterMap.compareExchange(nullptr, charmap.get())) {
       charmap.get()->AddRef();
     }
@@ -537,7 +587,7 @@ nsresult gfxFontconfigFontEntry::ReadCMAP(FontInfoData* aFontInfoData) {
 
   LOG_FONTLIST(("(fontlist-cmap) name: %s, size: %zu hash: %8.8x%s\n",
                 mName.get(), charmap->SizeOfIncludingThis(moz_malloc_size_of),
-                charmap->mHash, mCharacterMap == charmap ? " new" : ""));
+                charmap->mHash, GetCharacterMapRaw() == charmap ? " new" : ""));
   if (LOG_CMAPDATA_ENABLED()) {
     char prefix[256];
     SprintfLiteral(prefix, "(cmapdata) name: %.220s", mName.get());
@@ -574,20 +624,16 @@ bool gfxFontconfigFontEntry::TestCharacterMap(uint32_t aCh) {
 }
 
 bool gfxFontconfigFontEntry::HasFontTable(uint32_t aTableTag) {
-  if (FTUserFontData* ufd = GetUserFontData()) {
-    if (ufd->FontData()) {
-      return !!gfxFontUtils::FindTableDirEntry(ufd->FontData(), aTableTag);
-    }
+  if (auto* ufd = GetUserFontData()) {
+    return !!gfxFontUtils::FindTableDirEntry(ufd->Data(), aTableTag);
   }
   return gfxFT2FontEntryBase::FaceHasTable(GetFTFace(), aTableTag);
 }
 
 hb_blob_t* gfxFontconfigFontEntry::GetFontTable(uint32_t aTableTag) {
   // for data fonts, read directly from the font data
-  if (FTUserFontData* ufd = GetUserFontData()) {
-    if (ufd->FontData()) {
-      return gfxFontUtils::GetTableFromFontData(ufd->FontData(), aTableTag);
-    }
+  if (auto* ufd = GetUserFontData()) {
+    return gfxFontUtils::GetTableFromFontData(ufd->Data(), aTableTag);
   }
 
   // Use the cache only if it has already been created.
@@ -861,15 +907,21 @@ static void PreparePattern(FcPattern* aPattern, bool aIsPrinterFont) {
   FcDefaultSubstitute(aPattern);
 }
 
-void gfxFontconfigFontEntry::UnscaledFontCache::MoveToFront(size_t aIndex) {
-  if (aIndex > 0) {
-    ThreadSafeWeakPtr<UnscaledFontFontconfig> front =
-        std::move(mUnscaledFonts[aIndex]);
-    for (size_t i = aIndex; i > 0; i--) {
-      mUnscaledFonts[i] = std::move(mUnscaledFonts[i - 1]);
+void gfxFontconfigFontEntry::UnscaledFontCache::Add(
+    const RefPtr<UnscaledFontFontconfig>& aUnscaledFont) {
+  // Find the oldest entry and replace that with the new font.
+  size_t oldestIdx = 0;
+  int32_t lastGen = mLastGeneration;
+  int32_t oldestAge = lastGen - mGenerations[0];
+  for (size_t i = 1; i < kNumEntries; i++) {
+    int32_t age = lastGen - mGenerations[i];
+    if (age > oldestAge) {
+      oldestIdx = i;
+      oldestAge = age;
     }
-    mUnscaledFonts[0] = std::move(front);
   }
+  mUnscaledFonts[oldestIdx] = aUnscaledFont;
+  mGenerations[oldestIdx] = ++mLastGeneration;
 }
 
 already_AddRefed<UnscaledFontFontconfig>
@@ -878,7 +930,7 @@ gfxFontconfigFontEntry::UnscaledFontCache::Lookup(const std::string& aFile,
   for (size_t i = 0; i < kNumEntries; i++) {
     RefPtr<UnscaledFontFontconfig> entry(mUnscaledFonts[i]);
     if (entry && entry->GetFile() == aFile && entry->GetIndex() == aIndex) {
-      MoveToFront(i);
+      mGenerations[i] = ++mLastGeneration;
       return entry.forget();
     }
   }
@@ -1034,10 +1086,9 @@ SharedFTFace* gfxFontconfigFontEntry::GetFTFace() {
   return mFTFace;
 }
 
-FTUserFontData* gfxFontconfigFontEntry::GetUserFontData() {
-  auto* face = GetFTFace();
-  if (face && face->GetData()) {
-    return static_cast<FTUserFontData*>(face->GetData());
+FontData* gfxFontconfigFontEntry::GetUserFontData() {
+  if (mUserFontData) {
+    return mUserFontData->mFontData;
   }
   return nullptr;
 }
@@ -1104,6 +1155,7 @@ FT_MM_Var* gfxFontconfigFontEntry::GetMMVar() {
   if (!ftFace) {
     return nullptr;
   }
+  AutoLockSharedFTFace faceLock(ftFace);
   if (FT_Err_Ok != (*sGetVar)(ftFace->GetFace(), &mMMVar)) {
     mMMVar = nullptr;
   }
@@ -1894,9 +1946,17 @@ void gfxFcPlatformFontList::InitSharedFontListForPlatform() {
                 })
             .get();
 
-    char* s = (char*)FcNameUnparse(aPattern);
-    nsAutoCString descriptor(s);
-    free(s);
+    // Intentionally using nsCString + Assign(), rather than nsAutoCString,
+    // since we copy the buffer around into an nsCString multiple times.
+    nsCString descriptor;
+    {
+      RefPtr<FcPattern> dupToUnparse =
+          MaybeEscapeFamilyForBrokenUnparse(aPattern);
+      char* s =
+          (char*)FcNameUnparse(dupToUnparse ? dupToUnparse.get() : aPattern);
+      descriptor.Assign(s);
+      free(s);
+    }
 
     if (fcCharsetParseBug) {
       // Escape any leading space in charset to work around FcNameParse bug.
@@ -2330,8 +2390,23 @@ already_AddRefed<gfxFontEntry> gfxFcPlatformFontList::LookupLocalFont(
 already_AddRefed<gfxFontEntry> gfxFcPlatformFontList::MakePlatformFont(
     const nsACString& aFontName, WeightRange aWeightForEntry,
     StretchRange aStretchForEntry, SlantStyleRange aStyleForEntry,
-    const uint8_t* aFontData, uint32_t aLength) {
-  RefPtr<FTUserFontData> ufd = new FTUserFontData(aFontData, aLength);
+    FontData* aFontData) {
+  // Make a copy of the font data with shaping tables stripped, and use this
+  // to instantiate the FreeType face; we only need this face to support
+  // rasterization, not shaping behaviors.
+  // We disable validation because the resource was already sanitized when
+  // initially downloaded; we're re-running OTS here purely to filter out the
+  // shaping-related tables.
+  gfxOTSExpandingMemoryStream<> output(aFontData->Length());
+  gfxOTSContext otsContext(/* aDropShapingTables = */ true,
+                           /* aDisableValidation = */ true);
+  if (!otsContext.Process(&output, aFontData->Data(), aFontData->Length())) {
+    return nullptr;
+  }
+  uint32_t length = output.Tell();
+  RefPtr ftFontData = MakeRefPtr<FontData>(
+      static_cast<const uint8_t*>(output.forget()), length);
+  RefPtr<FTUserFontData> ufd = new FTUserFontData(ftFontData);
   RefPtr<SharedFTFace> face = ufd->CloneFace();
   if (!face) {
     return nullptr;
@@ -2627,13 +2702,15 @@ void gfxFcPlatformFontList::AddGenericFonts(
       aLanguage == nsGkAtoms::x_math) {
     nsAtom* langGroup = GetLangGroup(aLanguage);
     nsAutoCString fontlistValue;
-    mFontPrefs->LookupName(PrefName(generic, langGroup), fontlistValue);
+    AutoLock lock(mLock);
+    GetFontPrefs()->LookupName(PrefName(generic, langGroup), fontlistValue);
     if (fontlistValue.IsEmpty()) {
       // The font name list may have two or more family names as comma
       // separated list.  In such case, not matching with generic font
       // name is fine because if the list prefers specific font, we
       // should try to use the pref with complicated path.
-      mFontPrefs->LookupNameList(PrefName(generic, langGroup), fontlistValue);
+      GetFontPrefs()->LookupNameList(PrefName(generic, langGroup),
+                                     fontlistValue);
     }
     if (!fontlistValue.IsEmpty()) {
       if (!fontlistValue.EqualsLiteral("serif") &&

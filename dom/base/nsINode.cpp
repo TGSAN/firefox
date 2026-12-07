@@ -77,6 +77,7 @@
 #include "nsCCUncollectableMarker.h"
 #include "nsCOMArray.h"
 #include "nsChildContentList.h"
+#include "nsClassHashtable.h"
 #include "nsContentCreatorFunctions.h"
 #include "nsContentUtils.h"
 #include "nsCycleCollectionParticipant.h"
@@ -220,8 +221,13 @@ nsINode::nsSlots::~nsSlots() {
     mChildNodes->InvalidateCacheIfAvailable();
   }
 
+  ClearWeakReference();
+}
+
+void nsINode::nsSlots::ClearWeakReference() {
   if (mWeakReference) {
     mWeakReference->NoticeNodeDestruction();
+    mWeakReference = nullptr;
   }
 }
 
@@ -249,6 +255,7 @@ void nsINode::nsSlots::Unlink(nsINode& aNode) {
     mChildNodes->InvalidateCacheIfAvailable();
     ImplCycleCollectionUnlink(mChildNodes);
   }
+  ClearWeakReference();
   ClearBoundObjects(*this, aNode);
 }
 
@@ -291,94 +298,52 @@ class ChildIndexCache {
   static nsIContent* GetChildAt(const nsINode* aParent, uint32_t aIndex) {
     MOZ_ASSERT(aParent->GetChildCount() > aIndex,
                "Caller should have checked bounds");
-    if (aParent == sLastInvalidatedParent) {
-      sLastInvalidatedParent = nullptr;
-    }
-    auto& entry =
-        sCache.LookupOrInsertWith(aParent, [&] { return MakeEntry(aParent); });
-    if (aIndex < entry.mChildren.Length()) {
-      return entry.mChildren[aIndex];
-    }
-    PopulateTo(entry, aParent, aIndex);
-    return entry.mChildren[aIndex];
+    Entry* entry = GetOrCreateEntry(aParent);
+    return entry->GetChildAt(aParent, aIndex);
   }
 
-  static uint32_t ComputeIndexOf(const nsINode* aParent,
-                                 const nsIContent* aChild) {
-    MOZ_ASSERT(aChild->GetParentNode() == aParent,
-               "Child is not actually a child of parent");
-    if (aParent == sLastInvalidatedParent) {
-      sLastInvalidatedParent = nullptr;
-    }
-    auto& entry =
-        sCache.LookupOrInsertWith(aParent, [&] { return MakeEntry(aParent); });
-
-    // Only use the hash map if the parent has enough children to make it
-    // worthwhile, otherwise scanning the array is likely faster and doesn't use
-    // extra memory.
-    const bool useHashMap = aParent->GetChildCount() >= kHashMapThreshold;
-
-    if (useHashMap) {
-      // First check if the child is already in the cache.
-      if (auto result = entry.mIndexMap.MaybeGet(aChild)) {
-        return *result;
-      }
-    }
-
-    // Scan the already-populated array portion, building hashmap entries as
-    // we go for children that haven't been indexed yet.
-    // If the hashmap is not used (child count below hashmap threshold), this is
-    // the main O(n) lookup loop.
-    for (auto index :
-         IntegerRange(entry.mIndexMap.Count(), entry.mChildren.Length())) {
-      if (useHashMap) {
-        entry.mIndexMap.InsertOrUpdate(entry.mChildren[index], index);
-      }
-      if (entry.mChildren[index] == aChild) {
-        return index;
-      }
-    }
-
-    // Extend the child array frontier, continuing to build the hashmap.
-    nsIContent* current = entry.mChildren.IsEmpty()
-                              ? aParent->GetFirstChild()
-                              : entry.mChildren.LastElement()->GetNextSibling();
-    while (current) {
-      const uint32_t index = entry.mChildren.Length();
-      entry.mChildren.AppendElement(current);
-      if (useHashMap) {
-        entry.mIndexMap.InsertOrUpdate(current, index);
-      }
-      if (current == aChild) {
-        return index;
-      }
-      current = current->GetNextSibling();
-    }
-    MOZ_ASSERT_UNREACHABLE("Child is not actually a child of parent");
-    return 0;
+  static Maybe<uint32_t> ComputeIndexOf(const nsINode* aParent,
+                                        const nsIContent* aChild) {
+    Entry* entry = GetOrCreateEntry(aParent);
+    return entry->ComputeIndexOf(aParent, aChild);
   }
 
-  static void Invalidate(const nsINode* aParent) {
+  // Invalidates the cache for a child-list mutation. |aPivot| is the child at
+  // (or, for an insertion, immediately after) the mutation point: every cached
+  // index from |aPivot|'s onward becomes stale, while the elements before it
+  // stay valid. The actual truncation is deferred to the next lookup
+  // (TruncateStaleElements), so a run of mutations with no lookup in between
+  // only lowers a watermark.
+  static void Invalidate(const nsINode* aParent, const nsIContent* aPivot) {
     MOZ_ASSERT(aParent);
     if (aParent->GetChildCount() < kThreshold) {
       return;
     }
     if (aParent->GetChildCount() == kThreshold) {
+      if (aParent == sLastAccessedParent) {
+        ForgetMemoizedEntry();
+      }
       sCache.Remove(aParent);
-      sLastInvalidatedParent = nullptr;
-      return;
-    }
-    if (aParent == sLastInvalidatedParent) {
       return;
     }
 
-    auto entry = sCache.Lookup(aParent);
-    if (entry) {
-      entry.Data().mChildren.ClearAndRetainStorage();
-      entry.Data().mIndexMap.Clear();
+    // Removing every child of a parent calls Invalidate once per child with no
+    // lookup in between, so reuse the memoized entry to avoid a hash lookup
+    // each time.
+    if (aParent != sLastAccessedParent) {
+      sLastAccessedParent = aParent;
+      sLastAccessedEntry = sCache.Get(aParent);
     }
 
-    sLastInvalidatedParent = aParent;
+    if (!sLastAccessedEntry) {
+      // There is one distinct situation where `sLastAccessedParent` is non-null
+      // and `sLastAccessedEntry` is null:
+      // If the parent has more than `kThreshold` children, but `GetChildAt()`
+      // or `ComputeIndexOf()` has never been called.
+      return;
+    }
+
+    sLastAccessedEntry->Invalidate(aPivot);
   }
 
 #ifdef DEBUG
@@ -386,53 +351,174 @@ class ChildIndexCache {
     return sCache.Contains(aParent);
   }
 
-  static const nsINode* LastInvalidatedParent() {
-    return sLastInvalidatedParent;
-  }
+  static const nsINode* LastAccessedParent() { return sLastAccessedParent; }
 #endif
 
  private:
   struct Entry {
-    nsTArray<nsIContent*> mChildren;
-    nsTHashMap<const nsIContent*, uint32_t> mIndexMap;
-  };
+    explicit Entry(uint32_t aChildCount) { mChildren.SetCapacity(aChildCount); }
 
-  static void PopulateTo(Entry& aEntry, const nsINode* aParent,
-                         uint32_t aIndex) {
-    if (aEntry.mChildren.Capacity() < aParent->GetChildCount()) {
-      aEntry.mChildren.SetCapacity(aParent->GetChildCount());
-    }
-    nsIContent* current =
-        aEntry.mChildren.IsEmpty()
-            ? aParent->GetFirstChild()
-            : aEntry.mChildren.LastElement()->GetNextSibling();
-    while (current) {
-      aEntry.mChildren.AppendElement(current);
-      if (aEntry.mChildren.Length() - 1 == aIndex) {
+    void Invalidate(const nsIContent* aPivot) {
+      if (!aPivot) {
+        mValidLength = 0;
         return;
       }
-      current = current->GetNextSibling();
+      if (auto index = mIndexMap.MaybeGet(aPivot)) {
+        mValidLength = std::min(mValidLength, *index);
+      } else {
+        // If the pivot element isn't in the map yet, we know that all
+        // elements which _are_ in the map are still valid (and when the
+        // map is empty, Count() is 0, correctly invalidating everything).
+        mValidLength = std::min(mValidLength, mIndexMap.Count());
+      }
     }
-  }
 
-  static Entry MakeEntry(const nsINode* aParent) {
-    Entry entry;
-    entry.mChildren.SetCapacity(aParent->GetChildCount());
+    nsIContent* GetChildAt(const nsINode* aParent, uint32_t aIndex) {
+      TruncateStaleElements();
+      PopulateTo(aParent, aIndex);
+      return mChildren[aIndex];
+    }
+
+    Maybe<uint32_t> ComputeIndexOf(const nsINode* aParent,
+                                   const nsIContent* aChild) {
+      TruncateStaleElements();
+
+      // Only grow the hash map if the parent has enough children to make it
+      // worthwhile, otherwise scanning the array is likely faster and doesn't
+      // use extra memory.
+      const bool useHashMap = aParent->GetChildCount() >= kHashMapThreshold;
+
+      if (auto result = mIndexMap.MaybeGet(aChild)) {
+        return result;
+      }
+
+      // Scan the already-populated array portion past the map prefix, building
+      // hashmap entries as we go for children that haven't been indexed yet.
+      // If the hashmap is not being grown, this is the main O(n) lookup loop.
+      for (auto index : IntegerRange(mIndexMap.Count(), mChildren.Length())) {
+        if (useHashMap) {
+          mIndexMap.InsertOrUpdate(mChildren[index], index);
+        }
+        if (mChildren[index] == aChild) {
+          return Some(index);
+        }
+      }
+
+      // Extend the child array frontier, continuing to build the hashmap.
+      nsIContent* current = mChildren.IsEmpty()
+                                ? aParent->GetFirstChild()
+                                : mChildren.LastElement()->GetNextSibling();
+      while (current) {
+        const uint32_t index = mChildren.Length();
+        mChildren.AppendElement(current);
+        mValidLength = mChildren.Length();
+        if (useHashMap) {
+          mIndexMap.InsertOrUpdate(current, index);
+        }
+        if (current == aChild) {
+          return Some(index);
+        }
+        current = current->GetNextSibling();
+      }
+      return Nothing();
+    }
+
+   private:
+    // Drops the stale tail recorded by a previous Invalidate(), if any.
+    void TruncateStaleElements() {
+      if (mValidLength == mChildren.Length()) {
+        return;
+      }
+      if (mValidLength == 0) {
+        mChildren.ClearAndRetainStorage();
+        mIndexMap.ClearAndRetainStorage();
+        return;
+      }
+      for (auto* invalidChild :
+           Span(mChildren).Last(mChildren.Length() - mValidLength)) {
+        mIndexMap.Remove(invalidChild);
+      }
+      mChildren.TruncateLength(mValidLength);
+    }
+
+    // Forward population only grows the array; the hash map is left for
+    // ComputeIndexOf to fill lazily (its fill-loop covers any array tail grown
+    // here).
+    void PopulateTo(const nsINode* aParent, uint32_t aIndex) {
+      if (aIndex < mChildren.Length()) {
+        return;
+      }
+      if (mChildren.Capacity() < aParent->GetChildCount()) {
+        mChildren.SetCapacity(aParent->GetChildCount());
+      }
+      nsIContent* current = mChildren.IsEmpty()
+                                ? aParent->GetFirstChild()
+                                : mChildren.LastElement()->GetNextSibling();
+      while (current) {
+        mChildren.AppendElement(current);
+        if (mChildren.Length() - 1 == aIndex) {
+          break;
+        }
+        current = current->GetNextSibling();
+      }
+      mValidLength = mChildren.Length();
+    }
+    // The array of children, lazily populated.
+    // Note that if an invalidation is pending (between `Invalidate()` and
+    // `TruncateStaleElements()`), the valid portion of the array is [0,
+    // mValidLength). The remaining elements are stale and may contain dangling
+    // pointers.
+    nsTArray<nsIContent*> mChildren;
+    nsTHashMap<const nsIContent*, uint32_t> mIndexMap;
+    // Number of leading entries in mChildren (and, when the hash map is used,
+    // mIndexMap) that are still known valid. Invalidate() only lowers this;
+    // TruncateStaleElements() drops the now-stale tail [mValidLength, end)
+    // lazily at the next lookup. Equal to mChildren.Length() outside of pending
+    // invalidation.
+    uint32_t mValidLength = 0;
+  };
+
+  // Returns aParent's (heap-allocated, stable) cache entry, creating it if
+  // needed, and memoizes it so a subsequent same-parent access -- another
+  // lookup or an Invalidate -- reuses the pointer without touching sCache.
+  static Entry* GetOrCreateEntry(const nsINode* aParent) {
+    if (aParent == sLastAccessedParent && sLastAccessedEntry) {
+      return sLastAccessedEntry;
+    }
+    Entry* entry = sCache.GetOrInsertNew(aParent, aParent->GetChildCount());
+    sLastAccessedParent = aParent;
+    sLastAccessedEntry = entry;
     return entry;
   }
 
-  static nsTHashMap<const nsINode*, Entry> sCache;
-  static const nsINode* sLastInvalidatedParent;
+  // Drops the memoized entry. The parent and entry pointer are a unit and must
+  // always be cleared together so a freed entry can never be dereferenced.
+  static void ForgetMemoizedEntry() {
+    sLastAccessedParent = nullptr;
+    sLastAccessedEntry = nullptr;
+  }
+
+  static nsClassHashtable<nsPtrHashKey<const nsINode>, Entry> sCache;
+  // Memoizes the most recently accessed entry (by a lookup or an Invalidate) so
+  // a run of operations on the same parent -- e.g. removing all its children,
+  // or repeatedly querying one parent -- avoids a per-call sCache lookup. The
+  // entry pointer is stable across rehashing because the entries are
+  // heap-allocated; it is dropped only when this parent's entry is removed (see
+  // Invalidate).
+  static const nsINode* sLastAccessedParent;
+  static Entry* sLastAccessedEntry;
 };
 
-nsTHashMap<const nsINode*, ChildIndexCache::Entry> ChildIndexCache::sCache;
-const nsINode* ChildIndexCache::sLastInvalidatedParent = nullptr;
+nsClassHashtable<nsPtrHashKey<const nsINode>, ChildIndexCache::Entry>
+    ChildIndexCache::sCache;
+const nsINode* ChildIndexCache::sLastAccessedParent = nullptr;
+ChildIndexCache::Entry* ChildIndexCache::sLastAccessedEntry = nullptr;
 
 nsINode::~nsINode() {
   MOZ_ASSERT(!ChildIndexCache::Contains(this),
              "Node still in ChildIndexCache at destruction?");
-  MOZ_ASSERT(ChildIndexCache::LastInvalidatedParent() != this,
-             "ChildIndexCache should have cleaned last invalidated parent");
+  MOZ_ASSERT(ChildIndexCache::LastAccessedParent() != this,
+             "ChildIndexCache still memoizing a node being destroyed?");
   MOZ_ASSERT(!HasSlots(), "LastRelease was not called?");
   MOZ_ASSERT(mSubtreeRoot == this, "Didn't restore state properly?");
 }
@@ -833,17 +919,21 @@ nsIContent* nsINode::GetSelectionRootContent(
 
   if (nsPresContext* presContext = aPresShell->GetPresContext()) {
     if (nsContentUtils::GetHTMLEditor(presContext)) {
-      // When there is an HTMLEditor, selection root should be one of focused
-      // editing host, <body> or root of the (sub)tree which this node belong.
-
-      // If this node is in design mode or this node is not editable, selection
-      // root should be the <body> if this node is not in any subtrees and there
-      // is a <body> or the root of the shadow DOM if this node is in a shadow
-      // or the document element.
-      // XXX If this node is not connected, it seems that this should return
-      // nullptr because this node is not selectable.
-      if (!IsInComposedDoc() || IsInDesignMode() ||
-          !HasFlag(NODE_IS_EDITABLE)) {
+      // If there is an HTMLEditor, this node may be in an editing host. If
+      // so, even if this node is not editable, the selection root should be
+      // the closest editing host.
+      if (IsContent() && IsInComposedDoc() && !IsInDesignMode()) {
+        if (nsIContent* const editableContent =
+                AsContent()->GetInclusiveEditableAncestor()) {
+          return editableContent->GetEditingHost();
+        }
+      }
+      // If there is an HTMLEditor and this node is in the design mode, we
+      // should return the <body>. Otherwise, if this is not connected to the
+      // document, return the subtree.
+      else if (IsInDesignMode() || !IsInComposedDoc()) {
+        // XXX If this node is not connected, it seems that this should return
+        // nullptr because this node is not selectable.
         Element* const bodyOrDocumentElement = [&]() -> Element* {
           if (Element* const bodyElement = OwnerDoc()->GetBodyElement()) {
             return bodyElement;
@@ -856,13 +946,8 @@ nsIContent* nsINode::GetSelectionRootContent(
                    ? bodyOrDocumentElement
                    : GetRootForContentSubtree(AsContent());
       }
-      // If this node is editable but not in the design mode, this is always an
-      // editable node in an editing host of contenteditable.  In this case,
-      // let's use the editing host element as selection root.
-      MOZ_ASSERT(IsEditable());
-      MOZ_ASSERT(!IsInDesignMode());
-      MOZ_ASSERT(IsContent());
-      return AsContent()->GetEditingHost();
+      // This node is not managed by HTMLEditor. So, let's fallback to the
+      // normal path.
     }
   }
 
@@ -887,21 +972,28 @@ nsIContent* nsINode::GetSelectionRootContent(
   // This node might be in another subtree, if so, we should find this subtree's
   // root.  Otherwise, we can return the content simply.
   NS_ENSURE_TRUE(content, nullptr);
-  if (!nsContentUtils::IsInSameAnonymousTree(this, content)) {
-    content = GetRootForContentSubtree(AsContent());
-    // Fixup for ShadowRoot because the ShadowRoot itself does not have a frame.
-    // Use the host as the root.
-    if (ShadowRoot* shadowRoot = ShadowRoot::FromNode(content)) {
-      content = shadowRoot->GetHost();
-      if (content && bool(aAllowCrossShadowBoundary)) {
-        content = content->GetSelectionRootContent(
-            aPresShell, aIgnoreOwnIndependentSelection,
-            aAllowCrossShadowBoundary);
-      }
-    }
+  if (nsContentUtils::IsInSameAnonymousTree(this, content)) {
+    return content;
   }
-
-  return content;
+  content = GetRootForContentSubtree(AsContent());
+  // Fixup for ShadowRoot because the ShadowRoot itself does not have a frame.
+  // Use the host as the root.
+  ShadowRoot* const shadowRoot = ShadowRoot::FromNode(content);
+  if (!shadowRoot) {
+    return content;
+  }
+  Element* const hostElement = shadowRoot->GetHost();
+  // If there is no host element, perhaps, the shadow is a UA shadow and was
+  // detached since content shadow cannot be deatched.
+  if (!hostElement) [[unlikely]] {
+    MOZ_ASSERT(shadowRoot->IsUAShadowRootSlow());
+    return content;
+  }
+  return bool(aAllowCrossShadowBoundary)
+             ? hostElement->GetSelectionRootContent(
+                   aPresShell, aIgnoreOwnIndependentSelection,
+                   aAllowCrossShadowBoundary)
+             : hostElement;
 }
 
 nsFrameSelection* nsINode::GetFrameSelection() const {
@@ -1919,7 +2011,8 @@ void nsINode::InsertChildBefore(
     return;
   }
 
-  MOZ_ASSERT(!aKid->GetParentNode(), "Inserting node that already has parent");
+  MOZ_DIAGNOSTIC_ASSERT(!aKid->GetParentNode(),
+                        "Inserting node that already has parent");
   MOZ_ASSERT(!IsAttr());
 
   // The id-handling code, and in the future possibly other code, need to
@@ -2005,6 +2098,7 @@ static IndexCacheSlot sIndexCache[CACHE_NUM_SLOTS];
 static inline void AddChildAndIndexToCache(const nsINode* aParent,
                                            const nsINode* aChild,
                                            uint32_t aChildIndex) {
+  MOZ_ASSERT(NS_IsMainThread());
   uint32_t index = CACHE_GET_INDEX(aParent);
   sIndexCache[index].mParent = aParent;
   sIndexCache[index].mChild = aChild;
@@ -2014,6 +2108,8 @@ static inline void AddChildAndIndexToCache(const nsINode* aParent,
 static inline void GetChildAndIndexFromCache(const nsINode* aParent,
                                              const nsINode** aChild,
                                              Maybe<uint32_t>* aChildIndex) {
+  MOZ_ASSERT(NS_IsMainThread());
+
   uint32_t index = CACHE_GET_INDEX(aParent);
   if (sIndexCache[index].mParent == aParent) {
     *aChild = sIndexCache[index].mChild;
@@ -2025,6 +2121,7 @@ static inline void GetChildAndIndexFromCache(const nsINode* aParent,
 }
 
 static inline void RemoveFromCache(const nsINode* aParent) {
+  MOZ_ASSERT(NS_IsMainThread());
   uint32_t index = CACHE_GET_INDEX(aParent);
   if (sIndexCache[index].mParent == aParent) {
     sIndexCache[index] = {nullptr, nullptr, UINT32_MAX};
@@ -2056,7 +2153,7 @@ void nsINode::InsertChildToChildList(nsIContent* aKid,
   MOZ_ASSERT(aNextSibling);
 
   RemoveFromCache(this);
-  ChildIndexCache::Invalidate(this);
+  ChildIndexCache::Invalidate(this, aNextSibling);
 
   nsIContent* previousSibling = aNextSibling->mPreviousOrLastSibling;
   aNextSibling->mPreviousOrLastSibling = aKid;
@@ -2078,7 +2175,7 @@ void nsINode::DisconnectChild(nsIContent* aKid) {
   MOZ_ASSERT(GetChildCount() > 0);
 
   RemoveFromCache(this);
-  ChildIndexCache::Invalidate(this);
+  ChildIndexCache::Invalidate(this, aKid);
 
   nsIContent* previousSibling = aKid->GetPreviousSibling();
   nsCOMPtr<nsIContent> ref = aKid;
@@ -2166,12 +2263,13 @@ Maybe<uint32_t> nsINode::ComputeIndexOf(const nsINode* aPossibleChild) const {
     return Nothing();
   }
   const nsIContent* contentChild = nsIContent::FromNode(aPossibleChild);
+  const bool isMainThread = NS_IsMainThread();
   if (contentChild && GetChildCount() >= ChildIndexCache::kThreshold &&
-      NS_IsMainThread()) {
-    return Some(ChildIndexCache::ComputeIndexOf(this, contentChild));
+      isMainThread) {
+    return ChildIndexCache::ComputeIndexOf(this, contentChild);
   }
 
-  if (MaybeCachesComputedIndex()) {
+  if (isMainThread && MaybeCachesComputedIndex()) {
     const nsINode* child;
     Maybe<uint32_t> maybeChildIndex;
     GetChildAndIndexFromCache(this, &child, &maybeChildIndex);
@@ -2212,7 +2310,7 @@ Maybe<uint32_t> nsINode::ComputeIndexOf(const nsINode* aPossibleChild) const {
   while (current) {
     MOZ_ASSERT(current->GetParentNode() == this);
     if (current == aPossibleChild) {
-      if (MaybeCachesComputedIndex()) {
+      if (isMainThread && MaybeCachesComputedIndex()) {
         AddChildAndIndexToCache(this, current, index);
       }
       return Some(index);
@@ -2243,11 +2341,6 @@ Maybe<uint32_t> nsINode::ComputeIndexInParentContent() const {
     return Nothing();
   }
   return parent->ComputeIndexOf(this);
-}
-
-bool nsINode::MaybeParentCachesComputedIndex() const {
-  nsINode* parent = GetParentNode();
-  return parent && parent->MaybeCachesComputedIndex();
 }
 
 uint32_t nsINode::GetFlatTreeChildCount() const {

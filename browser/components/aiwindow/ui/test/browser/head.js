@@ -14,14 +14,18 @@ ChromeUtils.defineESModuleGetters(this, {
   ChatConversation:
     "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs",
   getModelForChoice:
-    "moz-src:///browser/components/aiwindow/ui/modules/AIWindowConstants.sys.mjs",
+    "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
   IntentClassifier:
     "moz-src:///browser/components/aiwindow/models/IntentClassifier.sys.mjs",
   openAIEngine: "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
+  PlacesTestUtils: "resource://testing-common/PlacesTestUtils.sys.mjs",
+  SearchTestUtils: "resource://testing-common/SearchTestUtils.sys.mjs",
   SessionStore: "resource:///modules/sessionstore/SessionStore.sys.mjs",
   SessionWindowUI: "resource:///modules/sessionstore/SessionWindowUI.sys.mjs",
   sinon: "resource://testing-common/Sinon.sys.mjs",
 });
+
+SearchTestUtils.init(this);
 
 const { _setLoadPromptForTesting } = ChromeUtils.importESModule(
   "moz-src:///browser/components/aiwindow/ui/modules/ChatConversation.sys.mjs"
@@ -44,7 +48,7 @@ let gRemoteClientStub;
 // Minimal RS records returned by the global getRemoteClient stub.
 // Version numbers must match FEATURE_MAJOR_VERSIONS in models/Utils.sys.mjs.
 const MOCK_RS_RECORDS = [
-  ["chat", 6],
+  ["chat", 7],
   ["title-generation", 1],
   ["conversation-starters-sidebar-system", 1],
   ["conversation-suggestions-sidebar-starter", 2],
@@ -87,7 +91,7 @@ const MOCK_RS_RECORDS = [
       purpose: "chat",
       parameters: {},
       prompts: "Test system prompt.",
-      version: "v6.0",
+      version: "v7.0",
     },
     {
       feature: "chat",
@@ -97,7 +101,7 @@ const MOCK_RS_RECORDS = [
       purpose: "chat",
       parameters: {},
       prompts: "Test system prompt.",
-      version: "v6.0",
+      version: "v7.0",
     },
     {
       feature: "chat",
@@ -107,7 +111,7 @@ const MOCK_RS_RECORDS = [
       purpose: "chat",
       parameters: {},
       prompts: "Test system prompt.",
-      version: "v6.0",
+      version: "v7.0",
     },
   ]);
 
@@ -120,6 +124,20 @@ add_setup(async function () {
       ["browser.smartwindow.chat.interactionCount", 0],
     ],
   });
+
+  // The smartbar submits a real SERP navigation whenever it resolves to the
+  // "search" action, which no amount of engine stubbing prevents. Point the
+  // default engine at a local host so a stray search can never reach the
+  // network and crash the harness (bug 2050017).
+  await SearchTestUtils.installSearchExtension(
+    {
+      name: "AIWindowTestEngine",
+      search_url: "https://example.org/aiwindow-test-serp/",
+      search_url_get_params: "?q={searchTerms}",
+      favicon_url: "https://example.com/favicon.ico",
+    },
+    { setAsDefault: true }
+  );
 
   // Stub intent engine so it doesn't attempt network requests
   const fakeIntentEngine = {
@@ -171,6 +189,21 @@ async function openAIWindow({ waitForTabURL = AIWINDOW_URL } = {}) {
 }
 
 /**
+ * Waits for the sidebar ai-window element to connect.
+ *
+ * @param {Window} win - Window reference
+ * @returns {Promise<MozBrowser>} - The sidebar browser element
+ */
+async function waitForSidebarReady(win) {
+  const sidebarBrowser = win.document.getElementById("ai-window-browser");
+  await BrowserTestUtils.waitForCondition(
+    () => sidebarBrowser.contentDocument?.querySelector("ai-window:defined"),
+    "Sidebar ai-window should be loaded"
+  );
+  return sidebarBrowser;
+}
+
+/**
  * Opens a new AI Window with about:blank
  * and the chat assistant sidebar open
  *
@@ -178,6 +211,16 @@ async function openAIWindow({ waitForTabURL = AIWINDOW_URL } = {}) {
  */
 async function openAIWindowWithSidebar() {
   const win = await openAIWindow();
+  return openAIWindowSidebar(win);
+}
+
+/**
+ * Navigates an AI Window to about:blank and opens the sidebar.
+ *
+ * @param {Window} win
+ * @returns {Promise<{win: Window, sidebarBrowser: MozBrowser}>}
+ */
+async function openAIWindowSidebar(win) {
   BrowserTestUtils.startLoadingURIString(
     win.gBrowser.selectedBrowser,
     "about:blank"
@@ -189,11 +232,7 @@ async function openAIWindowWithSidebar() {
     info("Opening sidebar");
     AIWindowUI.toggleSidebar(win);
   }
-  const sidebarBrowser = win.document.getElementById("ai-window-browser");
-  await BrowserTestUtils.waitForCondition(
-    () => sidebarBrowser.contentDocument?.querySelector("ai-window:defined"),
-    "Sidebar ai-window should be loaded"
-  );
+  const sidebarBrowser = await waitForSidebarReady(win);
   return { win, sidebarBrowser };
 }
 
@@ -953,13 +992,13 @@ async function getSmartbarModelSelectData(browser) {
 }
 
 /**
- * Switches to a different model in the smartbar.
+ * Switches to a model in the smartbar by choice ID.
  *
  * @param {MozBrowser} browser - The browser element
- * @param {number} modelIndex - Model index to switch to
+ * @param {string} modelChoiceId - Model choice id to switch to
  */
-async function switchSmartbarModel(browser, modelIndex) {
-  return SpecialPowers.spawn(browser, [modelIndex], async index => {
+async function switchSmartbarModel(browser, modelChoiceId) {
+  return SpecialPowers.spawn(browser, [modelChoiceId], async choiceId => {
     const aiWindowElement = content.document.querySelector("ai-window");
     const smartbar = aiWindowElement.shadowRoot.querySelector(
       "#ai-window-smartbar"
@@ -976,7 +1015,11 @@ async function switchSmartbarModel(browser, modelIndex) {
     );
 
     const modelKeys = Object.keys(modelSelect.availableModels);
-    const targetModelId = modelSelect.availableModels[modelKeys[index]].model;
+    const index = modelKeys.indexOf(choiceId);
+    if (index === -1) {
+      throw new Error(`Model choice "${choiceId}" not available`);
+    }
+    const targetModelId = modelSelect.availableModels[choiceId].model;
     panelList.querySelectorAll("button.model-item")[index].click();
 
     await ContentTaskUtils.waitForMutationCondition(
@@ -1541,7 +1584,10 @@ async function getUserMessageChipLabels(sidebarBrowser, messageIndex = 0) {
 async function withServer(serverOptions, task) {
   const { server, port } = startMockOpenAI(serverOptions);
   await SpecialPowers.pushPrefEnv({
-    set: [["browser.smartwindow.endpoint", `http://localhost:${port}/v1`]],
+    set: [
+      ["browser.smartwindow.endpoint", `http://localhost:${port}/v1`],
+      ["browser.smartwindow.customEndpoint", `http://localhost:${port}/v1`],
+    ],
   });
 
   const getFxAccountTokenStub = sinon

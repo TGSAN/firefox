@@ -50,6 +50,7 @@
 #include "jit/ScalarReplacement.h"
 #include "jit/ScriptFromCalleeToken.h"
 #include "jit/SimpleAllocator.h"
+#include "jit/Simulator.h"
 #include "jit/Sink.h"
 #include "jit/TypeAnalysis.h"
 #include "jit/UnrollLoops.h"
@@ -58,9 +59,11 @@
 #include "jit/WarpOracle.h"
 #include "jit/WasmBCE.h"
 #include "jit/WasmRefTypeAnalysis.h"
+#include "js/friend/StackLimits.h"
 #include "js/friend/UsageStatistics.h"  // JSUseCounter
 #include "js/Printf.h"
 #include "js/UniquePtr.h"
+#include "util/Denormals.h"
 #include "util/Memory.h"
 #include "util/WindowsWrapper.h"
 #include "vm/HelperThreads.h"
@@ -72,6 +75,7 @@
 #include "gc/GC-inl.h"
 #include "gc/StableCellHasher-inl.h"
 #include "jit/InlineScriptTree-inl.h"
+#include "jit/JSJitFrameIter-inl.h"
 #include "jit/MacroAssembler-inl.h"
 #include "jit/SafepointIndex-inl.h"
 #include "vm/GeckoProfiler-inl.h"
@@ -409,6 +413,34 @@ void JitRuntime::TraceWeakJitcodeGlobalTable(JSRuntime* rt, JSTracer* trc) {
   if (rt->hasJitRuntime() && rt->jitRuntime()->hasJitcodeGlobalTable()) {
     rt->jitRuntime()->getJitcodeGlobalTable()->traceWeak(rt, trc);
   }
+}
+
+void JitRuntime::handleGrowSlotsForPureCall(JSContext* cx) {
+  MOZ_ASSERT(inPureCall());
+
+  // We only set the inPureCall flag for calls in Ion code with alias
+  // sets that claim not to have arbitrary side-effects. Therefore, we
+  // should not have re-entered JIT code, and the call that set the
+  // flag should be the innermost frame (aside from the exit frame).
+  MOZ_RELEASE_ASSERT(cx->activation()->isJit());
+  JitActivation* activation = cx->activation()->asJit();
+  MOZ_RELEASE_ASSERT(activation->hasExitFP());
+
+  JSJitFrameIter frame(activation);
+  // We currently only set this flag for DOM calls.
+  MOZ_RELEASE_ASSERT(frame.isExitFrameLayout<IonDOMExitFrameLayout>());
+  ++frame;
+  MOZ_RELEASE_ASSERT(frame.isIonJS());
+
+  // If we've already invalidated, we've cleared the IonScript
+  // pointer, so we can't invalidate again.
+  if (frame.checkInvalidation()) {
+    return;
+  }
+
+  JitSpew(JitSpew_IonInvalidate,
+          "Invalidating frame: slots reallocated during pure call");
+  Invalidate(cx, frame.script());
 }
 
 bool JitZone::addInlinedCompilation(const IonScriptKey& ionScriptKey,
@@ -845,7 +877,7 @@ void IonScript::copyICEntries(const uint32_t* icEntries) {
 }
 
 const SafepointIndex* IonScript::getSafepointIndex(uint32_t disp) const {
-  MOZ_ASSERT(numSafepointIndices() > 0);
+  MOZ_RELEASE_ASSERT(numSafepointIndices() > 0);
 
   const SafepointIndex* table = safepointIndices();
   if (numSafepointIndices() == 1) {
@@ -859,7 +891,7 @@ const SafepointIndex* IonScript::getSafepointIndex(uint32_t disp) const {
   uint32_t max = table[maxEntry].displacement();
 
   // Raise if the element is not in the list.
-  MOZ_ASSERT(min <= disp && disp <= max);
+  MOZ_RELEASE_ASSERT(min <= disp && disp <= max);
 
   // Approximate the location of the FrameInfo.
   size_t guess = (disp - min) * (maxEntry - minEntry) / (max - min) + minEntry;
@@ -954,6 +986,7 @@ namespace js {
 namespace jit {
 
 bool OptimizeMIR(MIRGenerator* mir) {
+  MOZ_ASSERT(!DenormalsDisabled());
   MIRGraph& graph = mir->graph();
 
   if (mir->shouldCancel("Start")) {
@@ -1469,6 +1502,13 @@ bool OptimizeMIR(MIRGenerator* mir) {
       if (!gvn.run(ValueNumberer::DontUpdateAliasAnalysis)) {
         return false;
       }
+
+      if (!EliminatePhis(mir, graph, ConservativeObservability)) {
+        return false;
+      }
+
+      AssertExtendedGraphCoherency(graph);
+
       // And tidy up any empty blocks.
       bool blocksFolded;
       if (!FoldEmptyBlocks(graph, &blocksFolded)) {
@@ -2377,6 +2417,20 @@ bool jit::IonCompileScriptForBaselineOSR(JSContext* cx, BaselineFrame* frame,
   MOZ_ASSERT(cx->runtime()->geckoProfiler().enabled() ==
              ion->hasProfilingInstrumentation());
   MOZ_ASSERT(ion->osrPc() == pc);
+
+  // The new Ion frame may be bigger than the baseline frame; ensure
+  // that it doesn't exceed the stack limit.
+  uint8_t* newsp =
+      reinterpret_cast<uint8_t*>(frame->framePrefix()) - ion->frameSize();
+#ifdef JS_SIMULATOR
+  if (Simulator::Current()->overRecursed(uintptr_t(newsp))) {
+#else
+  AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.checkWithStackPointerDontReport(cx, newsp)) {
+#endif
+    ReportOverRecursed(cx);
+    return false;
+  }
 
   ion->resetOsrPcMismatchCounter();
 

@@ -12,6 +12,7 @@
 #include "gfxHarfBuzzShaper.h"
 #include "gfxPlatformFontList.h"
 #include "gfxUserFontSet.h"
+#include "mozilla/CheckedInt.h"
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/dom/WorkerCommon.h"
 #include "mozilla/gfx/2D.h"
@@ -127,7 +128,9 @@ bool gfxTextRun::NeedsGlyphExtents() const {
 void* gfxTextRun::AllocateStorageForTextRun(size_t aSize, uint32_t aLength) {
   // Allocate the storage we need, returning nullptr on failure rather than
   // throwing an exception (because web content can create huge runs).
-  void* storage = malloc(aSize + aLength * sizeof(CompressedGlyph));
+  CheckedInt<size_t> storageSize =
+      CheckedInt<size_t>(aLength) * sizeof(CompressedGlyph) + aSize;
+  void* storage = storageSize.isValid() ? malloc(storageSize.value()) : nullptr;
   if (!storage) {
     NS_WARNING("failed to allocate storage for text run!");
     return nullptr;
@@ -135,7 +138,7 @@ void* gfxTextRun::AllocateStorageForTextRun(size_t aSize, uint32_t aLength) {
 
   // Initialize the glyph storage (beyond aSize) to zero
   memset(reinterpret_cast<char*>(storage) + aSize, 0,
-         aLength * sizeof(CompressedGlyph));
+         storageSize.value() - aSize);
 
   return storage;
 }
@@ -243,11 +246,13 @@ gfxTextRun::LigatureData gfxTextRun::ComputeLigatureData(
   LigatureData result;
   const CompressedGlyph* charGlyphs = mCharacterGlyphs;
 
-  uint32_t i;
-  for (i = aPartRange.start; !charGlyphs[i].IsLigatureGroupStart(); --i) {
-    NS_ASSERTION(i > 0, "Ligature at the start of the run??");
+  uint32_t i = aPartRange.start;
+  while (i && !charGlyphs[i].IsLigatureGroupStart()) {
+    --i;
   }
+  NS_ASSERTION(charGlyphs[i].IsLigatureGroupStart(), "Ligature at run start?");
   result.mRange.start = i;
+
   for (i = aPartRange.start + 1;
        i < GetLength() && !charGlyphs[i].IsLigatureGroupStart(); ++i) {
   }
@@ -596,7 +601,7 @@ void gfxTextRun::Draw(const Range aRange, const gfx::Point aPt,
 
   // Set up parameters that will be constant across all glyph runs we need
   // to draw, regardless of the font used.
-  TextRunDrawParams params(aParams.paletteCache);
+  TextRunDrawParams params(aParams.paletteValueSet);
   params.context = aParams.context;
   params.devPerApp = 1.0 / double(GetAppUnitsPerDevUnit());
   params.isVerticalRun = IsVertical();
@@ -694,13 +699,15 @@ void gfxTextRun::Draw(const Range aRange, const gfx::Point aPt,
 }
 
 // This method is mostly parallel to Draw().
-void gfxTextRun::DrawEmphasisMarks(
-    gfxContext* aContext, gfxTextRun* aMark, gfxFloat aMarkAdvance,
-    gfx::Point aPt, Range aRange, const PropertyProvider* aProvider,
-    mozilla::gfx::PaletteCache& aPaletteCache) const {
+void gfxTextRun::DrawEmphasisMarks(gfxContext* aContext, gfxTextRun* aMark,
+                                   gfxFloat aMarkAdvance, gfx::Point aPt,
+                                   Range aRange,
+                                   const PropertyProvider* aProvider,
+                                   gfx::FontPaletteValueSet* aPaletteValueSet)
+      const {
   MOZ_ASSERT(aRange.end <= GetLength());
 
-  EmphasisMarkDrawParams params(aContext, aPaletteCache);
+  EmphasisMarkDrawParams params(aContext, aPaletteValueSet);
   params.mark = aMark;
   params.advance = aMarkAdvance;
   params.direction = GetDirection();
@@ -1201,21 +1208,15 @@ gfxFloat gfxTextRun::GetAdvanceWidth(
 
   // Account for all remaining spacing here. This is more efficient than
   // processing it along with the glyphs.
-  if (aProvider && (mFlags & gfx::ShapedTextFlags::TEXT_ENABLE_SPACING)) {
-    uint32_t i;
-    AutoTArray<PropertyProvider::Spacing, 200> spacingBuffer;
-    if (spacingBuffer.AppendElements(aRange.Length(), fallible)) {
-      if (GetAdjustedSpacing(this, ligatureRange, *aProvider,
-                             spacingBuffer.Elements())) {
-        for (i = 0; i < ligatureRange.Length(); ++i) {
-          PropertyProvider::Spacing* space = &spacingBuffer[i];
-          result += space->mBefore + space->mAfter;
-        }
-        if (aSpacing) {
-          aSpacing->mBefore = spacingBuffer[0].mBefore;
-          aSpacing->mAfter = spacingBuffer.LastElement().mAfter;
-        }
-      }
+  AutoTArray<PropertyProvider::Spacing, 200> spacingBuffer;
+  if (GetAdjustedSpacingArray(aRange, aProvider, ligatureRange,
+                              &spacingBuffer)) {
+    for (const PropertyProvider::Spacing& space : spacingBuffer) {
+      result += space.mBefore + space.mAfter;
+    }
+    if (aSpacing) {
+      aSpacing->mBefore = spacingBuffer[0].mBefore;
+      aSpacing->mAfter = spacingBuffer.LastElement().mAfter;
     }
   }
 
@@ -1398,8 +1399,8 @@ void gfxTextRun::SanitizeGlyphRuns() {
     // ligature glyphs from wrong font (seen with U+FEFF in reftest 474417-1, as
     // Core Text eliminates the glyph, which makes it appear as if a ligature
     // has been formed)
-    while (charGlyphs[aRun.mCharacterOffset].IsLigatureContinuation() &&
-           aRun.mCharacterOffset < GetLength()) {
+    while (aRun.mCharacterOffset < GetLength() &&
+           charGlyphs[aRun.mCharacterOffset].IsLigatureContinuation()) {
       aRun.mCharacterOffset++;
     }
 
@@ -1433,9 +1434,10 @@ void gfxTextRun::CopyGlyphDataFrom(gfxShapedWord* aShapedWord,
     for (uint32_t i = 0; i < wordLen; ++i, ++aOffset) {
       const CompressedGlyph& g = wordGlyphs[i];
       if (!g.IsSimpleGlyph()) {
+        uint32_t count = g.GetGlyphCount();
         const DetailedGlyph* details =
-            g.GetGlyphCount() > 0 ? aShapedWord->GetDetailedGlyphs(i) : nullptr;
-        SetDetailedGlyphs(aOffset, g.GetGlyphCount(), details);
+            count > 0 ? aShapedWord->GetDetailedGlyphs(i, count) : nullptr;
+        SetDetailedGlyphs(aOffset, count, details);
       }
       charGlyphs[aOffset] = g;
     }
@@ -1464,11 +1466,10 @@ void gfxTextRun::CopyGlyphDataFrom(gfxTextRun* aSource, Range aRange,
                             ? CompressedGlyph::FLAG_BREAK_TYPE_NONE
                             : dstGlyphs[i].CanBreakBefore());
     if (!g.IsSimpleGlyph()) {
-      uint32_t count = g.GetGlyphCount();
-      if (count > 0) {
+      if (uint32_t count = g.GetGlyphCount()) {
         // DetailedGlyphs allocation is infallible, so this should never be
         // null unless the source textrun is somehow broken.
-        DetailedGlyph* src = aSource->GetDetailedGlyphs(i + aRange.start);
+        const auto* src = aSource->GetDetailedGlyphs(i + aRange.start, count);
         MOZ_ASSERT(src, "missing DetailedGlyphs?");
         if (src) {
           DetailedGlyph* dst = AllocateDetailedGlyphs(i + aDest, count);
@@ -1627,15 +1628,12 @@ void gfxTextRun::FetchGlyphExtents(DrawTarget* aRefDrawTarget) const {
           }
         }
       } else if (!glyphData->IsMissing()) {
-        uint32_t glyphCount = glyphData->GetGlyphCount();
-        if (glyphCount == 0) {
+        uint32_t count = glyphData->GetGlyphCount();
+        if (count == 0) {
           continue;
         }
-        const gfxTextRun::DetailedGlyph* details = GetDetailedGlyphs(j);
-        if (!details) {
-          continue;
-        }
-        for (uint32_t k = 0; k < glyphCount; ++k, ++details) {
+        const auto* details = GetDetailedGlyphs(j, count);
+        for (uint32_t k = 0; k < count; ++k, ++details) {
           uint32_t glyphIndex = details->mGlyphID;
           if (!extents->IsGlyphKnownWithTightExtentsLocked(glyphIndex)) {
 #ifdef DEBUG_TEXT_RUN_STORAGE_METRICS
@@ -1755,19 +1753,19 @@ void gfxTextRun::Dump(FILE* out) {
       line.AppendPrintf(" id=%d adv=%d", glyphData.GetSimpleGlyph(),
                         glyphData.GetSimpleAdvance());
     } else {
-      uint32_t count = glyphData.GetGlyphCount();
-      if (count) {
+      if (uint32_t count = glyphData.GetGlyphCount()) {
+        const auto* glyphs = GetDetailedGlyphs(i, count);
         line += " ids=";
         for (uint32_t j = 0; j < count; j++) {
-          line.AppendPrintf(j ? ",%d" : "%d", GetDetailedGlyphs(i)[j].mGlyphID);
+          line.AppendPrintf(j ? ",%d" : "%d", glyphs[j].mGlyphID);
         }
         line += " advs=";
         for (uint32_t j = 0; j < count; j++) {
-          line.AppendPrintf(j ? ",%d" : "%d", GetDetailedGlyphs(i)[j].mAdvance);
+          line.AppendPrintf(j ? ",%d" : "%d", glyphs[j].mAdvance);
         }
         line += " offsets=";
         for (uint32_t j = 0; j < count; j++) {
-          auto offset = GetDetailedGlyphs(i)[j].mOffset;
+          auto offset = glyphs[j].mOffset;
           line.AppendPrintf(j ? ",(%g,%g)" : "(%g,%g)", offset.x.value,
                             offset.y.value);
         }
@@ -2049,24 +2047,27 @@ already_AddRefed<gfxFont> gfxFontGroup::GetFontAt(uint32_t i, uint32_t aCh,
 
   RefPtr<gfxFont> font = ff.Font();
   if (!font) {
-    gfxFontEntry* fe = ff.FontEntry();
+    RefPtr<gfxFontEntry> fe = ff.FontEntry();
     if (!fe) {
       return nullptr;
     }
-    gfxCharacterMap* unicodeRangeMap = nullptr;
+    RefPtr<gfxCharacterMap> unicodeRangeMap;
     if (fe->mIsUserFontContainer) {
-      gfxUserFontEntry* ufe = static_cast<gfxUserFontEntry*>(fe);
+      // This raw pointer is OK because fe holds a strong ref to the object.
+      gfxUserFontEntry* ufe = static_cast<gfxUserFontEntry*>(fe.get());
       if (ufe->LoadState() == gfxUserFontEntry::STATUS_NOT_LOADED &&
           ufe->CharacterInUnicodeRange(aCh) && !*aLoading) {
         ufe->Load();
         ff.CheckState(mSkipDrawing);
         *aLoading = ff.IsLoading();
       }
+      unicodeRangeMap = ufe->GetUnicodeRangeMap();
+      // Update fe to refer to the actual platform font entry, rather than the
+      // webfont wrapper. After this, we no longer have a strong ref to ufe.
       fe = ufe->GetPlatformFontEntry();
       if (!fe) {
         return nullptr;
       }
-      unicodeRangeMap = ufe->GetUnicodeRangeMap();
     }
     font = fe->FindOrMakeFont(&mStyle, unicodeRangeMap);
     if (!font || !font->Valid()) {
@@ -2109,8 +2110,7 @@ bool gfxFontGroup::FamilyFace::EqualsUserFont(
   gfxFontEntry* fe = FontEntry();
   // if there's a font, the entry is the underlying platform font
   if (mFontCreated) {
-    gfxFontEntry* pfe = aUserFont->GetPlatformFontEntry();
-    if (pfe == fe) {
+    if (aUserFont->PlatformFontEntryEquals(fe)) {
       return true;
     }
   } else if (fe == aUserFont) {
@@ -3398,7 +3398,7 @@ already_AddRefed<gfxFont> gfxFontGroup::FindFontForChar(
           loading = true;
         }
 
-        gfxFontEntry* pfe = ufe->GetPlatformFontEntry();
+        RefPtr<gfxFontEntry> pfe = ufe->GetPlatformFontEntry();
         if (pfe && (pfe->HasCharacter(aCh) ||
                     (fallbackChar && pfe->HasCharacter(fallbackChar)))) {
           font = GetFontAt(i, aCh, &loading);

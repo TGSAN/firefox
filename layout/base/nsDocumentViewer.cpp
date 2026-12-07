@@ -636,18 +636,6 @@ nsresult nsDocumentViewer::InitPresentationStuff(bool aDoInitialReflow) {
 
   AttachToTopLevelWidget();
 
-  if (aDoInitialReflow) {
-    // Since Initialize() will create frames for *all* items
-    // that are currently in the document tree, we need to flush
-    // any pending notifications to prevent the content sink from
-    // duplicating layout frames for content it has added to the tree
-    // but hasn't notified the document about. (Bug 154018)
-    //
-    // Note that we are flushing before we add mPresShell as an observer
-    // to avoid bogus notifications.
-    mDocument->FlushPendingNotifications(FlushType::ContentAndNotify);
-  }
-
   mPresShell->BeginObservingDocument();
 
   // Initialize our view manager
@@ -1971,6 +1959,10 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP nsDocumentViewer::SelectAll() {
     return NS_ERROR_FAILURE;
   }
 
+  // XXX Chrome and Safari select all in the shadow, but we do it in the <body>
+  // or the document element. Shouldn't we consider the root element from the
+  // selection range or the focused element if there is no selection range and
+  // use the shadow root?
   nsCOMPtr<nsINode> bodyNode;
   if (mDocument->IsHTMLOrXHTML()) {
     // XXXbz why not just do GetBody() for all documents, then GetRootElement()

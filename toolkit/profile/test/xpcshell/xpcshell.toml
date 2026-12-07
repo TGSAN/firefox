@@ -31,6 +31,8 @@ run-if = ["os == 'mac'"]
 
 ["test_delete_dirs.js"]
 
+["test_encrypted_databases_marker.js"]
+
 ["test_find_currentProfile.js"]
 
 ["test_fix_directory_case.js"]
@@ -135,6 +137,16 @@ skip-if = [
 ["test_steal_inuse.js"]
 
 ["test_storeid.js"]
+
+["test_unreadable_ini.js"]
+
+["test_unreadable_ini_createprofile.js"]
+
+["test_unreadable_ini_no_profile.js"]
+
+["test_unreadable_ini_p.js"]
+
+["test_unreadable_ini_profilemanager.js"]
 
 ["test_update_paths.js"]
 

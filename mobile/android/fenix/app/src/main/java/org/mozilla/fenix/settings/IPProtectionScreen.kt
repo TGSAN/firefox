@@ -28,6 +28,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -38,6 +40,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
@@ -74,6 +79,7 @@ private val PROMO_ILLUSTRATION_SIZE = 60.dp
  * The main VPN / IP Protection settings screen.
  *
  * @param state Current [IPProtectionHandler.StateInfo] to render.
+ * @param snackbarHostState The [SnackbarHostState] used to display snackbars.
  * @param readyToUse Whether the user is entitled to use the service.
  * @param syncingData Whether the data sync is in progress.
  * @param promoDate Locale-formatted end date used by the promo copy when the user is on a metered
@@ -90,6 +96,7 @@ private val PROMO_ILLUSTRATION_SIZE = 60.dp
 @Composable
 fun IPProtectionScreen(
     state: IPProtectionState,
+    snackbarHostState: SnackbarHostState,
     readyToUse: Boolean,
     syncingData: Boolean,
     promoDate: String?,
@@ -100,13 +107,19 @@ fun IPProtectionScreen(
     onDebugActionClick: () -> Unit = {},
     onNavigateBack: () -> Unit,
 ) {
+    val screenTitle = stringResource(R.string.ip_protection_title)
+
     Scaffold(
+        modifier = Modifier.semantics { paneTitle = screenTitle },
         topBar = {
             IPProtectionTopAppBar(
                 showDebugAction = showDebugAction,
                 onNavigateBack = onNavigateBack,
                 onDebugActionClick = onDebugActionClick,
             )
+        },
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState)
         },
     ) { paddingValues ->
         Surface(
@@ -168,6 +181,7 @@ private fun IPProtectionTopAppBar(
             Text(
                 text = stringResource(R.string.ip_protection_title),
                 style = FirefoxTheme.typography.headline5,
+                modifier = Modifier.semantics { heading() },
             )
         },
         navigationIcon = {
@@ -414,6 +428,7 @@ private fun IPProtectionScreenActivePreview(
                 remainingDataBytes = 40 * BYTES_PER_GB.toLong(),
                 maxDataBytes = 50 * BYTES_PER_GB.toLong(),
             ),
+            snackbarHostState = SnackbarHostState(),
             readyToUse = true,
             syncingData = false,
             promoDate = null,
@@ -440,6 +455,7 @@ private fun IPProtectionScreenNotEnrolledPreview(
                 serviceStatus = ServiceState.Unauthenticated,
                 maxDataBytes = 0L,
             ),
+            snackbarHostState = SnackbarHostState(),
             readyToUse = false,
             syncingData = true,
             promoDate = "January 31",
@@ -467,6 +483,7 @@ private fun IPProtectionScreenPausedPreview(
                 maxDataBytes = 50 * BYTES_PER_GB.toLong(),
                 remainingDataBytes = 0L,
             ),
+            snackbarHostState = SnackbarHostState(),
             readyToUse = true,
             syncingData = false,
             promoDate = null,
@@ -494,6 +511,7 @@ private fun IPProtectionScreenConnectingPreview(
                 remainingDataBytes = 40 * BYTES_PER_GB.toLong(),
                 maxDataBytes = 50 * BYTES_PER_GB.toLong(),
             ),
+            snackbarHostState = SnackbarHostState(),
             readyToUse = false,
             syncingData = false,
             promoDate = null,

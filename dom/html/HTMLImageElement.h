@@ -199,9 +199,7 @@ class HTMLImageElement final : public nsGenericHTMLElement,
     SetHTMLAttr(nsGkAtoms::lowsrc, aLowsrc, aError);
   }
 
-#ifdef DEBUG
-  HTMLFormElement* GetFormInternal() const;
-#endif
+  HTMLFormElement* GetFormInternal() const { return mForm; }
   void SetForm(HTMLFormElement* aForm);
   void ClearForm(bool aRemoveFromForm);
 
@@ -356,9 +354,9 @@ class HTMLImageElement final : public nsGenericHTMLElement,
   // Created when we're tracking responsive image state
   RefPtr<ResponsiveImageSelector> mResponsiveSelector;
 
-  // This is a weak reference that this element and the HTMLFormElement
+  // This is a strong reference that this element and the HTMLFormElement
   // cooperate in maintaining.
-  HTMLFormElement* mForm = nullptr;
+  RefPtr<HTMLFormElement> mForm;
 
  private:
   bool SourceElementMatches(Element* aSourceElement);
@@ -391,8 +389,7 @@ class HTMLImageElement final : public nsGenericHTMLElement,
   void SetLazyLoading();
 
   bool IsInPicture() const {
-    return GetParentElement() &&
-           GetParentElement()->IsHTMLElement(nsGkAtoms::picture);
+    return mParent && mParent->IsHTMLElement(nsGkAtoms::picture);
   }
 
   void InvalidateAttributeMapping();

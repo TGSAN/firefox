@@ -241,11 +241,6 @@ void FontFaceSetImpl::FindMatchingFontFaces(
   }
 }
 
-bool FontFaceSetImpl::ReadyPromiseIsPending() const {
-  RecursiveMutexAutoLock lock(mMutex);
-  return mOwner && mOwner->ReadyPromiseIsPending();
-}
-
 FontFaceSetLoadStatus FontFaceSetImpl::Status() {
   RecursiveMutexAutoLock lock(mMutex);
   FlushUserFontSet();
@@ -365,21 +360,24 @@ void FontFaceSetImpl::UpdateUserFontEntry(gfxUserFontEntry* aEntry,
                                           gfxUserFontAttributes&& aAttr) {
   MOZ_ASSERT(NS_IsMainThread());
 
-  bool resetFamilyName = !aEntry->mFamilyName.IsEmpty() &&
-                         aEntry->mFamilyName != aAttr.mFamilyName;
-  // aFontFace already has a user font entry, so we update its attributes
-  // rather than creating a new one.
-  aEntry->UpdateAttributes(std::move(aAttr));
-  // If the family name has changed, remove the entry from its current family
-  // and clear the mFamilyName field so it can be reset when added to a new
-  // family.
+  nsCString familyName = aEntry->FamilyName();
+  bool resetFamilyName =
+      !familyName.IsEmpty() && familyName != aAttr.mFamilyName;
   if (resetFamilyName) {
-    RefPtr<gfxUserFontFamily> family = LookupFamily(aEntry->mFamilyName);
+    // If the family name has changed, remove the entry from its current family
+    // and clear the mFamilyName field so it can be reset when added to a new
+    // family.
+    AutoWriteLock lock(aEntry->mLock);
+    RefPtr<gfxUserFontFamily> family = LookupFamily(familyName);
     if (family) {
       family->RemoveFontEntry(aEntry);
     }
     aEntry->mFamilyName.Truncate(0);
   }
+
+  // aFontFace already has a user font entry, so we update its attributes
+  // rather than creating a new one.
+  aEntry->UpdateAttributes(std::move(aAttr));
 }
 
 class FontFaceSetImpl::UpdateUserFontEntryRunnable final
@@ -773,6 +771,7 @@ void FontFaceSetImpl::CheckLoadingStarted() {
   }
 
   mStatus = FontFaceSetLoadStatus::Loading;
+  mLoadingFinishedScheduled = false;
 
   if (IsOnOwningThread()) {
     OnLoadingStarted();
@@ -822,7 +821,7 @@ void FontFaceSetImpl::CheckLoadingFinished() {
     return;
   }
 
-  if (!ReadyPromiseIsPending()) {
+  if (mLoadingFinishedScheduled) {
     // We've already resolved mReady (or set the flag to do that lazily) and
     // dispatched the loadingdone/loadingerror events.
     return;
@@ -834,21 +833,26 @@ void FontFaceSetImpl::CheckLoadingFinished() {
   }
 
   mStatus = FontFaceSetLoadStatus::Loaded;
-
-  if (IsOnOwningThread()) {
-    OnLoadingFinished();
-    return;
-  }
+  mLoadingFinishedScheduled = true;
 
   DispatchToOwningThread(
       "FontFaceSetImpl::CheckLoadingFinished",
-      [self = RefPtr{this}]() { self->OnLoadingFinished(); });
+      [self = RefPtr{this}]()
+          MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA { self->OnLoadingFinished(); });
 }
 
 void FontFaceSetImpl::OnLoadingFinished() {
-  RecursiveMutexAutoLock lock(mMutex);
-  if (mOwner) {
-    mOwner->MaybeResolve();
+  RefPtr<FontFaceSet> owner;
+  {
+    RecursiveMutexAutoLock lock(mMutex);
+    if (mStatus != FontFaceSetLoadStatus::Loaded) {
+      // Someone scheduled a load since the last time we were here.
+      return;
+    }
+    owner = mOwner;
+  }
+  if (owner) {
+    owner->MaybeResolve();
   }
 }
 

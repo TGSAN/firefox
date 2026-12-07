@@ -529,7 +529,9 @@ void StyleSheet::GetSourceURL(nsACString& aSourceURL) {
   Servo_StyleSheet_GetSourceURL(mInner->mContents, &aSourceURL);
 }
 
-css::Rule* StyleSheet::GetDOMOwnerRule() const { return GetOwnerRule(); }
+already_AddRefed<css::Rule> StyleSheet::GetDOMOwnerRule() const {
+  return do_AddRef(GetOwnerRule());
+}
 
 // https://drafts.csswg.org/cssom/#dom-cssstylesheet-insertrule
 // https://wicg.github.io/construct-stylesheets/#dom-cssstylesheet-insertrule
@@ -1052,7 +1054,14 @@ dom::MediaList* StyleSheet::Media() {
 
 JSObject* StyleSheet::WrapObject(JSContext* aCx,
                                  JS::Handle<JSObject*> aGivenProto) {
-  return dom::CSSStyleSheet_Binding::Wrap(aCx, this, aGivenProto);
+  // An imported sheet may be kept alive only by an import rule awaiting
+  // deletion by the cycle collector, and Wrap() might GC.
+  JS::Rooted<JSObject*> result(aCx);
+  {
+    RefPtr kungFuDeathGrip{this};
+    result = dom::CSSStyleSheet_Binding::Wrap(aCx, this, aGivenProto);
+  }
+  return result;
 }
 
 void StyleSheet::FixUpRuleListAfterContentsChangeIfNeeded(bool aFromClone) {
@@ -1180,9 +1189,8 @@ RefPtr<StyleSheetParsePromise> StyleSheet::ParseSheet(
   // @import rules are disallowed due to this decision:
   // https://github.com/WICG/construct-stylesheets/issues/119#issuecomment-588352418
   // We may allow @import rules again in the future.
-  auto allowImportRules = SelfOrAncestorIsConstructed()
-                              ? StyleAllowImportRules::No
-                              : StyleAllowImportRules::Yes;
+  auto allowImportRules =
+      IsConstructed() ? StyleAllowImportRules::No : StyleAllowImportRules::Yes;
   if (aLoadData->get()->mRecordErrors) {
     MOZ_ASSERT(NS_IsMainThread());
     RefPtr<StyleStylesheetContents> contents =
@@ -1274,9 +1282,8 @@ void StyleSheet::ParseSheetSync(
     return eCompatibility_FullStandards;
   }();
 
-  auto allowImportRules = SelfOrAncestorIsConstructed()
-                              ? StyleAllowImportRules::No
-                              : StyleAllowImportRules::Yes;
+  auto allowImportRules =
+      IsConstructed() ? StyleAllowImportRules::No : StyleAllowImportRules::Yes;
 
   Inner().mContents =
       Servo_StyleSheet_FromUTF8Bytes(

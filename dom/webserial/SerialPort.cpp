@@ -137,7 +137,7 @@ void SerialPort::Shutdown() {
   if (mState == State::Opened || mState == State::Closing) {
     mState = State::Closed;
     // Don't have to wait for this
-    RefPtr<Promise> ignoredPromise = CloseStreams();
+    RefPtr<Promise> ignoredPromise = CloseStreams(StreamCloseMode::Forced);
   }
 
   if (mOpenPromise) {
@@ -285,7 +285,6 @@ already_AddRefed<Promise> SerialPort::Open(const SerialOptions& aOptions,
             // Step 9.3: Set this.[[state]] to "opened".
             self->mState = State::Opened;
             self->UpdateWorkerRef();
-            self->NotifySharingStateChanged(true);
             // Step 9.4: Set this.[[bufferSize]].
             self->mBufferSize = bufferSize;
             self->mPipeCapacity = std::max(bufferSize, kMinSerialPortPumpSize);
@@ -529,7 +528,7 @@ already_AddRefed<Promise> SerialPort::Close(ErrorResult& aRv) {
   // promise to wait for all (steps 5-8). Our pendingClosePromise is
   // effectively resolved once both streams are nulled (step 6), so the
   // combined promise just waits for the cancel and abort to finish.
-  RefPtr<Promise> combinedPromise = CloseStreams();
+  RefPtr<Promise> combinedPromise = CloseStreams(StreamCloseMode::Graceful);
   if (!combinedPromise) {
     combinedPromise = Promise::CreateResolvedWithUndefined(global, aRv);
     if (NS_WARN_IF(aRv.Failed())) {
@@ -559,7 +558,6 @@ already_AddRefed<Promise> SerialPort::Close(ErrorResult& aRv) {
           aSelf->mState = State::Closed;
         }
         aSelf->UpdateWorkerRef();
-        aSelf->NotifySharingStateChanged(false);
         if (RefPtr<Promise> closePromise = aSelf->mClosePromise.forget()) {
           closePromise->MaybeReject(aReason);
         }
@@ -598,11 +596,10 @@ already_AddRefed<Promise> SerialPort::Forget(ErrorResult& aRv) {
 
   if (wasActive) {
     // Don't have to wait for this
-    RefPtr<Promise> ignoredPromise = CloseStreams();
+    RefPtr<Promise> ignoredPromise = CloseStreams(StreamCloseMode::Graceful);
   }
 
   UpdateWorkerRef();
-  NotifySharingStateChanged(false);
 
   if (mChild) {
     RefPtr<SerialPortChild> child = mChild;
@@ -652,11 +649,10 @@ void SerialPort::MarkForgotten() {
 
   if (wasActive) {
     // Don't have to wait for this
-    RefPtr<Promise> ignoredPromise = CloseStreams();
+    RefPtr<Promise> ignoredPromise = CloseStreams(StreamCloseMode::Graceful);
   }
 
   UpdateWorkerRef();
-  NotifySharingStateChanged(false);
 }
 
 void SerialPort::GetInfo(SerialPortInfo& aRetVal, ErrorResult& aRv) {
@@ -707,20 +703,6 @@ WritableStream* SerialPort::GetWritable() {
   return mWritable;
 }
 
-void SerialPort::NotifySharingStateChanged(bool aConnected) {
-  if (!mChild) {
-    return;
-  }
-
-  RefPtr<SerialPortChild> child = mChild;
-  nsISerialEventTarget* actorTarget = child->GetActorEventTarget();
-  if (actorTarget) {
-    actorTarget->Dispatch(NS_NewRunnableFunction(
-        "SerialPort::SendUpdateSharingState",
-        [child, aConnected]() { child->SendUpdateSharingState(aConnected); }));
-  }
-}
-
 void SerialPort::OnActorDestroyed() {
   if (mHasShutdown) {
     return;
@@ -731,8 +713,7 @@ void SerialPort::OnActorDestroyed() {
            NS_ConvertUTF16toUTF8(mInfo.id()).get()));
 
   // Clear the child reference first since the actor is already destroyed.
-  // This prevents MarkForgotten/NotifySharingStateChanged from trying to
-  // use the dead actor.
+  // This prevents MarkForgotten from trying to use the dead actor.
   mChild = nullptr;
 
   // Mark the port as forgotten (closes streams, updates worker ref).
@@ -767,9 +748,8 @@ void SerialPort::NotifyDisconnected() {
   }
   mPhysicallyPresent = false;
   // Don't have to wait for this
-  RefPtr<Promise> ignoredPromise = CloseStreams();
+  RefPtr<Promise> ignoredPromise = CloseStreams(StreamCloseMode::Graceful);
   UpdateWorkerRef();
-  NotifySharingStateChanged(false);
 
   auto event = MakeRefPtr<Event>(this, nullptr, nullptr);
   event->InitEvent(u"disconnect"_ns, true, false);
@@ -940,7 +920,6 @@ void SerialPort::SettleClosePromise(nsresult aResult) {
     mState = State::Closed;
   }
   UpdateWorkerRef();
-  NotifySharingStateChanged(false);
   if (RefPtr<Promise> closePromise = mClosePromise.forget()) {
     if (NS_SUCCEEDED(aResult)) {
       closePromise->MaybeResolveWithUndefined();
@@ -951,7 +930,7 @@ void SerialPort::SettleClosePromise(nsresult aResult) {
   }
 }
 
-already_AddRefed<Promise> SerialPort::CloseStreams() {
+already_AddRefed<Promise> SerialPort::CloseStreams(StreamCloseMode aMode) {
   nsIGlobalObject* global = GetRelevantGlobal();
   if (!global) {
     return nullptr;
@@ -963,8 +942,9 @@ already_AddRefed<Promise> SerialPort::CloseStreams() {
 
   MOZ_LOG(gWebSerialLog, LogLevel::Info,
           ("SerialPort[%p]::CloseStreams closing streams "
-           "(readable=%p, writable=%p)",
-           this, mReadable.get(), mWritable.get()));
+           "(readable=%p, writable=%p, mode=%s)",
+           this, mReadable.get(), mWritable.get(),
+           aMode == StreamCloseMode::Forced ? "forced" : "graceful"));
 
   AutoJSAPI jsapi;
   if (!jsapi.Init(global)) {
@@ -973,13 +953,32 @@ already_AddRefed<Promise> SerialPort::CloseStreams() {
 
   JSContext* cx = jsapi.cx();
 
-  // Cancel the readable and abort the writable, collecting their promises.
-  nsTArray<RefPtr<Promise>> streamPromises;
-
   RefPtr<DOMException> exception =
       DOMException::Create(NS_ERROR_DOM_NETWORK_ERR, "Port has been closed"_ns);
   JS::Rooted<JS::Value> errorVal(cx);
   bool hasError = ToJSValue(cx, exception, &errorVal);
+
+  // Error the streams instead of aborting, so we don't dispatchevents
+  // or runauthor-visible algorithms. The OS resources are released by
+  // mChild->Shutdown() in Shutdown().
+  if (aMode == StreamCloseMode::Forced) {
+    if (mReadable && hasError) {
+      IgnoredErrorResult rv;
+      RefPtr readable = mReadable;
+      readable->ErrorNative(cx, errorVal, rv);
+    }
+    if (mWritable && hasError) {
+      IgnoredErrorResult rv;
+      RefPtr writable = mWritable;
+      writable->ErrorNative(cx, errorVal, rv);
+    }
+    mReadable = nullptr;
+    mWritable = nullptr;
+    return nullptr;
+  }
+
+  // Cancel the readable and abort the writable, collecting their promises.
+  nsTArray<RefPtr<Promise>> streamPromises;
 
   if (mReadable && hasError) {
     IgnoredErrorResult rv;

@@ -171,7 +171,7 @@ bool Compartment::wrap(JSContext* cx, MutableHandleString strp) {
    * the atom as being in use by the new zone.
    */
   if (str->isAtom()) {
-    cx->markAtom(&str->asAtom());
+    cx->recordRef(&str->asAtom());
     return true;
   }
 
@@ -256,6 +256,13 @@ bool Compartment::getNonWrapperObjectForCurrentCompartment(
     }
 
     MOZ_ASSERT(IsWindowProxy(obj) || IsDOMRemoteProxyObject(obj));
+
+    // The WindowProxy may live in a different (nuked) realm than the Window we
+    // checked above, so re-check AllowNewWrapper.
+    if (obj->compartment() != this && !AllowNewWrapper(this, obj)) {
+      obj.set(NewDeadProxyObject(cx, obj));
+      return !!obj;
+    }
 
     // We crossed a compartment boundary there, so may now have a gray object.
     // This function is not allowed to return gray objects, so don't do that.
@@ -455,24 +462,8 @@ bool Compartment::wrap(JSContext* cx, MutableHandle<GCVector<Value>> vec) {
   return true;
 }
 
-static inline bool ShouldTraceWrapper(JSObject* wrapper,
-                                      Compartment::EdgeSelector whichEdges) {
-  switch (whichEdges) {
-    case Compartment::AllEdges:
-      return true;
-    case Compartment::NonGrayEdges:
-      return !wrapper->isMarkedGray();
-    case Compartment::GrayEdges:
-      return wrapper->isMarkedGray();
-    case Compartment::BlackEdges:
-      return wrapper->isMarkedBlack();
-    default:
-      MOZ_CRASH("Unexpected EdgeSelector value");
-  }
-}
-
-void Compartment::traceWrapperTargetsInCollectedZones(JSTracer* trc,
-                                                      EdgeSelector whichEdges) {
+void Compartment::traceWrapperTargetsInCollectedZones(
+    JSTracer* trc, gc::EdgeSelector whichEdges) {
   // Trace cross compartment wrapper private pointers into collected zones to
   // either mark or update them. Wrapped object pointers are updated by
   // sweepCrossCompartmentObjectWrappers().
@@ -490,31 +481,10 @@ void Compartment::traceWrapperTargetsInCollectedZones(JSTracer* trc,
     for (auto iter = objectWrapperMappingsTo(c); !iter.done(); iter.next()) {
       JSObject* obj = iter.get().value().unbarrieredGet();
       ProxyObject* wrapper = &obj->as<ProxyObject>();
-      if (ShouldTraceWrapper(wrapper, whichEdges)) {
+      if (ShouldTraceEdge(wrapper, whichEdges)) {
         ProxyObject::traceEdgeToTarget(trc, wrapper);
       }
     }
-  }
-}
-
-/* static */
-void Compartment::traceIncomingCrossCompartmentEdgesForZoneGC(
-    JSTracer* trc, EdgeSelector whichEdges) {
-  MOZ_ASSERT(JS::RuntimeHeapIsMajorCollecting());
-
-  for (ZonesIter zone(trc->runtime(), SkipAtoms); !zone.done(); zone.next()) {
-    if (zone->isCollectingFromAnyThread()) {
-      continue;
-    }
-
-    for (CompartmentsInZoneIter c(zone); !c.done(); c.next()) {
-      c->traceWrapperTargetsInCollectedZones(trc, whichEdges);
-    }
-  }
-
-  // Currently we trace all debugger edges as black.
-  if (whichEdges != GrayEdges) {
-    DebugAPI::traceCrossCompartmentEdges(trc);
   }
 }
 
@@ -541,7 +511,7 @@ void Compartment::fixupCrossCompartmentObjectWrappersAfterMovingGC(
 
   // Trace the wrappers in the map to update their cross-compartment edges
   // to wrapped values in other compartments that may have been moved.
-  traceWrapperTargetsInCollectedZones(trc, AllEdges);
+  traceWrapperTargetsInCollectedZones(trc, gc::AllEdges);
 }
 
 void Compartment::fixupAfterMovingGC(JSTracer* trc) {

@@ -26,6 +26,8 @@ import mozilla.components.feature.addons.update.DefaultAddonUpdater
 import mozilla.components.feature.autofill.AutofillConfiguration
 import mozilla.components.feature.summarize.PageSummaryFeature
 import mozilla.components.feature.summarize.settings.SummarizationSettings
+import mozilla.components.lib.ai.controls.AIFeatureBlockStorage
+import mozilla.components.lib.ai.controls.dataStore
 import mozilla.components.lib.ai.controls.default
 import mozilla.components.lib.crash.store.CrashAction
 import mozilla.components.lib.crash.store.CrashMiddleware
@@ -89,6 +91,7 @@ import org.mozilla.fenix.home.sports.SportsWidgetMiddleware
 import org.mozilla.fenix.home.sports.WorldCupMatchesRepository
 import org.mozilla.fenix.home.sports.client.AppServicesWorldCupMatchesClient
 import org.mozilla.fenix.home.sports.client.mockWorldCupBaseHost
+import org.mozilla.fenix.home.sports.hasWorldCupEnded
 import org.mozilla.fenix.ipprotection.IPProtectionManager
 import org.mozilla.fenix.ipprotection.store.DefaultIPProtectionPromptRepository
 import org.mozilla.fenix.messaging.state.MessagingMiddleware
@@ -451,7 +454,7 @@ class Components(private val context: Context) {
         DefaultFenixSettingsIndexer(
             context = context,
             excludedPreferenceKeys = {
-                if (!settings.enableHomepageSportsWidget) {
+                if (!settings.enableHomepageSportsWidget || hasWorldCupEnded()) {
                     setOf(context.getString(R.string.pref_key_show_homepage_sports_widget))
                 } else {
                     emptySet()
@@ -512,6 +515,10 @@ class Components(private val context: Context) {
         )
     }
 
+    val aiFeatureBlockStorage by lazyMonitored {
+        AIFeatureBlockStorage.dataStore(context)
+    }
+
     val summarizationSettings: SummarizationSettings by lazyMonitored {
         SummarizationSettings.dataStore(context)
     }
@@ -543,7 +550,7 @@ class Components(private val context: Context) {
     @Suppress("unused")
     val aiControlsFeatureBlock by lazyMonitored {
         AIFeatureBlock.default(
-            context,
+            storage = aiFeatureBlockStorage,
             registry = aiFeatureRegistry,
         )
     }
@@ -566,6 +573,7 @@ class Components(private val context: Context) {
             browserStore = core.store,
             syncStore = backgroundServices.syncStore,
             lazyFxaAccountManager = lazy { backgroundServices.accountManager },
+            lazyAppStore = lazy { appStore },
             settings = settings,
             context = context,
         )

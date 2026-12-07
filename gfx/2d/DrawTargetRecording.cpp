@@ -4,7 +4,6 @@
 
 #include "DrawTargetRecording.h"
 #include "DrawTargetSkia.h"
-#include "InlineTranslator.h"
 #include "PathRecording.h"
 #include <stdio.h>
 
@@ -70,7 +69,7 @@ static bool EnsureSurfaceStoredRecording(DrawEventRecorderPrivate* aRecorder,
   return true;
 }
 
-class SourceSurfaceRecording final : public SourceSurface {
+class SourceSurfaceRecording : public SourceSurface {
  public:
   MOZ_DECLARE_REFCOUNTED_VIRTUAL_TYPENAME(SourceSurfaceRecording, override)
 
@@ -85,9 +84,19 @@ class SourceSurfaceRecording final : public SourceSurface {
   }
 
   ~SourceSurfaceRecording() {
-    mRecorder->RemoveStoredObject(this);
-    mRecorder->RecordEvent(
-        RecordedSourceSurfaceDestruction(ReferencePtr(this)));
+    ReferencePtr self(this);
+    if (NS_IsMainThread()) {
+      mRecorder->RemoveStoredObject(self);
+      mRecorder->RecordEvent(RecordedSourceSurfaceDestruction(self));
+      return;
+    }
+
+    // The recorder owns the deletion so no need to hold a strong ref to it.
+    mRecorder->AddPendingDeletion(
+        [recorder = MOZ_KnownLive(mRecorder.get()), self]() {
+          recorder->RemoveStoredObject(self);
+          recorder->RecordEvent(RecordedSourceSurfaceDestruction(self));
+        });
   }
 
   SurfaceType GetType() const override { return SurfaceType::RECORDING; }
@@ -541,8 +550,6 @@ void DrawTargetRecording::DrawSurface(SourceSurface* aSurface,
     return;
   }
 
-  // TODO: Should we TryToReplaySurface here (and in other entrypoints)?
-
   MarkChanged();
 
   EnsureSurfaceStoredRecording(mRecorder, aSurface, "DrawSurface");
@@ -551,16 +558,12 @@ void DrawTargetRecording::DrawSurface(SourceSurface* aSurface,
       RecordedDrawSurface(aSurface, aDest, aSource, aSurfOptions, aOptions));
 }
 
-bool DrawTargetRecording::TryToReplaySurface(SourceSurface* aSurface,
-                                             const Rect& aDest,
-                                             const Rect& aSource) {
+bool DrawTarget::TryToReplaySurface(SourceSurface* aSurface, const Rect& aDest,
+                                    const Rect& aSource) {
   if (aSurface->GetType() != SurfaceType::RECORDING) {
     return false;
   }
   auto* recordingSurface = static_cast<SourceSurfaceRecording*>(aSurface);
-  if (recordingSurface->mRecorder == mRecorder) {
-    return false;
-  }
   if (!recordingSurface->mRecorder ||
       recordingSurface->mRecorder->GetRecorderType() != RecorderType::MEMORY) {
     return false;
@@ -574,8 +577,6 @@ bool DrawTargetRecording::TryToReplaySurface(SourceSurface* aSurface,
   if (!memRecorder->mOutputStream.mValid || !memRecorder->mOutputStream.mData) {
     return true;
   }
-
-  MarkChanged();
 
   // Map points in the source surface's content space to our current user
   // space (aSource -> aDest). Pre* methods prepend, so build right-to-left:
@@ -737,6 +738,9 @@ void DrawTargetRecording::PopClip() {
 }
 
 bool DrawTargetRecording::RemoveAllClips() {
+  if (!mPushedLayers.empty()) {
+    return false;
+  }
   RecordEventSelfSkipFlushTransform(RecordedRemoveAllClips());
   return true;
 }

@@ -1518,6 +1518,8 @@ bool js::SetPrototype(JSContext* cx, HandleObject obj, HandleObject proto,
     }
   }
 
+  MaybePreserveDOMWrapper(cx, obj);
+
   Rooted<TaggedProto> taggedProto(cx, TaggedProto(proto));
   if (!JSObject::setProtoUnchecked(cx, obj, taggedProto)) {
     return false;
@@ -1585,6 +1587,8 @@ bool js::PreventExtensions(JSContext* cx, HandleObject obj,
     // non-extensible; that's fine because these changes are not observable.
     ObjectElements::PrepareForPreventExtensions(cx, nobj);
   }
+
+  MaybePreserveDOMWrapper(cx, obj);
 
   // Finally, set the NotExtensible flag on the Shape and ObjectElements.
   if (!JSObject::setFlag(cx, obj, ObjectFlag::NotExtensible)) {
@@ -2128,6 +2132,9 @@ bool js::IsPrototypeOf(JSContext* cx, HandleObject protoObj, JSObject* obj,
 JSObject* js::PrimitiveToObject(JSContext* cx, const Value& v) {
   MOZ_ASSERT(v.isPrimitive());
 
+  // Note: if a new primitive type is added here, its constructor
+  // should also be resolved in the JSOp::FunctionThis case in
+  // WarpScriptOracle::createScriptSnapshot.
   switch (v.type()) {
     case ValueType::String: {
       Rooted<JSString*> str(cx, v.toString());

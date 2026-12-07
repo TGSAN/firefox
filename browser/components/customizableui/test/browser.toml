@@ -269,6 +269,7 @@ skip-if = [
 ["browser_PanelMultiView_focus.js"]
 
 ["browser_PanelMultiView_keyboard.js"]
+support-files = ["file_embedded_document.html"]
 
 ["browser_addons_area.js"]
 
@@ -451,8 +452,6 @@ skip-if = [
   "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11'",
   "os == 'win'",
 ]
-
-["browser_uidensity_auto_compact.js"]
 
 ["browser_unified_extensions_reset.js"]
 

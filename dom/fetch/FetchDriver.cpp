@@ -363,6 +363,10 @@ already_AddRefed<PreloaderBase> FetchDriver::FindPreload(nsIURI* aURI) {
     // Preloads are mapped on the document, no document, no preload.
     return nullptr;
   }
+  if (mRequest->ContentPolicyType() != nsIContentPolicy::TYPE_FETCH) {
+    // Only plain fetch() requests can consume an as=fetch preload.
+    return nullptr;
+  }
   CORSMode cors;
   switch (mRequest->Mode()) {
     case RequestMode::No_cors:
@@ -712,14 +716,6 @@ nsresult FetchDriver::HttpFetch(
           principal, mRequest->InterceptionContentPolicyType(), redirectChain,
           mRequest->InterceptionFromThirdParty()));
     }
-  }
-
-  if (mDocument && mDocument->GetEmbedderElement() &&
-      mDocument->GetEmbedderElement()->IsAnyOfHTMLElements(nsGkAtoms::object,
-                                                           nsGkAtoms::embed)) {
-    nsCOMPtr<nsILoadInfo> loadInfo = chan->LoadInfo();
-    rv = loadInfo->SetIsFromObjectOrEmbed(true);
-    NS_ENSURE_SUCCESS(rv, rv);
   }
 
   // Insert ourselves into the notification callbacks chain so we can set

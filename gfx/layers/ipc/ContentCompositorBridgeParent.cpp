@@ -56,30 +56,37 @@ ContentCompositorBridgeParent::AllocPAPZCTreeManagerParent(
     return nullptr;
   }
 
-  StaticMonitorAutoLock lock(CompositorBridgeParent::sIndirectLayerTreesLock);
-  CompositorBridgeParent::LayerTreeState& state =
-      CompositorBridgeParent::sIndirectLayerTrees[aLayersId];
+  return CompositorBridgeParent::WithIndirectLayerTreesLock(
+      [&](const StaticMonitorAutoLock& aProofOfLock)
+          -> already_AddRefed<PAPZCTreeManagerParent> {
+        CompositorBridgeParent::LayerTreeState& state =
+            CompositorBridgeParent::EnsureLayerTreeStateUnderLock(aLayersId,
+                                                                  aProofOfLock);
 
-  // If the widget has shutdown its compositor, we may not have had a chance yet
-  // to unmap our layers id, and we could get here without a parent compositor.
-  // In this case return an empty APZCTM.
-  if (!state.mParent) {
-    // Note: we immediately call ClearTree since otherwise the APZCTM will
-    // retain a reference to itself, through the checkerboard observer.
-    LayersId dummyId{0};
-    const bool connectedToWebRender = false;
-    RefPtr<APZCTreeManager> temp = APZCTreeManager::Create(dummyId);
-    RefPtr tempUpdater = MakeRefPtr<APZUpdater>(temp, connectedToWebRender);
-    tempUpdater->ClearTree(dummyId);
-    return MakeAndAddRef<APZCTreeManagerParent>(aLayersId, temp, tempUpdater);
-  }
+        // If the widget has shutdown its compositor, we may not have had a
+        // chance yet to unmap our layers id, and we could get here without a
+        // parent compositor. In this case return an empty APZCTM.
+        if (!state.mParent) {
+          // Note: we immediately call ClearTree since otherwise the APZCTM will
+          // retain a reference to itself, through the checkerboard observer.
+          LayersId dummyId{0};
+          const bool connectedToWebRender = false;
+          RefPtr<APZCTreeManager> temp = APZCTreeManager::Create(dummyId);
+          RefPtr tempUpdater =
+              MakeRefPtr<APZUpdater>(temp, connectedToWebRender);
+          tempUpdater->ClearTree(dummyId);
+          return MakeAndAddRef<APZCTreeManagerParent>(aLayersId, temp,
+                                                      tempUpdater);
+        }
 
-  // If we do not have APZ enabled, we should gracefully fail.
-  if (!state.mParent->GetOptions().UseAPZ()) {
-    return nullptr;
-  }
+        // If we do not have APZ enabled, we should gracefully fail.
+        if (!state.mParent->GetOptions().UseAPZ()) {
+          return nullptr;
+        }
 
-  return state.mParent->AllocateAPZCTreeManagerParent(lock, aLayersId, state);
+        return state.mParent->AllocateAPZCTreeManagerParent(aProofOfLock,
+                                                            aLayersId, state);
+      });
 }
 
 already_AddRefed<PAPZParent> ContentCompositorBridgeParent::AllocPAPZParent(
@@ -90,13 +97,16 @@ already_AddRefed<PAPZParent> ContentCompositorBridgeParent::AllocPAPZParent(
     return nullptr;
   }
 
-  auto controller = MakeRefPtr<RemoteContentController>();
+  auto controller = MakeRefPtr<RemoteContentController>(aLayersId);
 
-  StaticMonitorAutoLock lock(CompositorBridgeParent::sIndirectLayerTreesLock);
-  CompositorBridgeParent::LayerTreeState& state =
-      CompositorBridgeParent::sIndirectLayerTrees[aLayersId];
-  MOZ_ASSERT(!state.mController);
-  state.mController = controller;
+  CompositorBridgeParent::WithIndirectLayerTreesLock(
+      [&](const StaticMonitorAutoLock& aProofOfLock) {
+        CompositorBridgeParent::LayerTreeState& state =
+            CompositorBridgeParent::EnsureLayerTreeStateUnderLock(aLayersId,
+                                                                  aProofOfLock);
+        MOZ_ASSERT(!state.mController);
+        state.mController = controller;
+      });
 
   return controller.forget();
 }
@@ -117,18 +127,30 @@ ContentCompositorBridgeParent::AllocPWebRenderBridgeParent(
   RefPtr<CompositorBridgeParent> cbp = nullptr;
   RefPtr<WebRenderBridgeParent> root = nullptr;
 
-  {  // scope lock
-    StaticMonitorAutoLock lock(CompositorBridgeParent::sIndirectLayerTreesLock);
-    MOZ_ASSERT(CompositorBridgeParent::sIndirectLayerTrees.find(layersId) !=
-               CompositorBridgeParent::sIndirectLayerTrees.end());
-    MOZ_ASSERT(
-        CompositorBridgeParent::sIndirectLayerTrees[layersId].mWrBridge ==
-        nullptr);
-    cbp = CompositorBridgeParent::sIndirectLayerTrees[layersId].mParent;
-    if (cbp) {
-      root = CompositorBridgeParent::sIndirectLayerTrees[cbp->RootLayerTreeId()]
-                 .mWrBridge;
-    }
+  bool alreadyHasBridge = CompositorBridgeParent::WithIndirectLayerTreesLock(
+      [&](const StaticMonitorAutoLock& aProofOfLock) {
+        MOZ_ASSERT(CompositorBridgeParent::GetLayerTreeStateUnderLock(
+            layersId, aProofOfLock));
+        CompositorBridgeParent::LayerTreeState& state =
+            CompositorBridgeParent::EnsureLayerTreeStateUnderLock(layersId,
+                                                                  aProofOfLock);
+        if (state.mWrBridge) {
+          return true;
+        }
+        cbp = state.mParent;
+        if (cbp) {
+          root = CompositorBridgeParent::EnsureLayerTreeStateUnderLock(
+                     cbp->RootLayerTreeId(), aProofOfLock)
+                     .mWrBridge;
+        }
+        return false;
+      });
+
+  if (alreadyHasBridge) {
+    NS_ERROR(
+        "Layer tree already has a WebRenderBridgeParent in "
+        "AllocPWebRenderBridgeParent; dropping message...");
+    return nullptr;
   }
 
   RefPtr<wr::WebRenderAPI> api;
@@ -149,45 +171,35 @@ ContentCompositorBridgeParent::AllocPWebRenderBridgeParent(
                                                   std::move(error));
   }
 
-  api = api->Clone();
   RefPtr<AsyncImagePipelineManager> holder = root->AsyncImageManager();
+  if (holder->HasLivePipeline(aPipelineId)) {
+    NS_ERROR(
+        "Pipeline already in use in AllocPWebRenderBridgeParent; dropping "
+        "message...");
+    return nullptr;
+  }
+
+  api = api->Clone();
   auto parent = MakeRefPtr<WebRenderBridgeParent>(
       this, aPipelineId, root->CompositorScheduler(), std::move(api),
       std::move(holder), cbp->GetVsyncInterval());
 
-  {  // scope lock
-    StaticMonitorAutoLock lock(CompositorBridgeParent::sIndirectLayerTreesLock);
-    CompositorBridgeParent::sIndirectLayerTrees[layersId]
-        .mContentCompositorBridgeParent = this;
-    CompositorBridgeParent::sIndirectLayerTrees[layersId].mWrBridge = parent;
-  }
+  CompositorBridgeParent::WithIndirectLayerTreesLock(
+      [&](const StaticMonitorAutoLock& aProofOfLock) {
+        CompositorBridgeParent::LayerTreeState& state =
+            CompositorBridgeParent::EnsureLayerTreeStateUnderLock(layersId,
+                                                                  aProofOfLock);
+        state.mContentCompositorBridgeParent = this;
+        state.mWrBridge = parent;
+      });
 
   return parent.forget();
 }
 
-mozilla::ipc::IPCResult ContentCompositorBridgeParent::RecvNotifyChildCreated(
-    const LayersId& child, CompositorOptions* aOptions) {
-  if (NS_WARN_IF(!LayerTreeOwnerTracker::Get()->IsMapped(child, OtherPid()))) {
-    return IPC_OK();
-  }
-
-  StaticMonitorAutoLock lock(CompositorBridgeParent::sIndirectLayerTreesLock);
-  for (auto it = CompositorBridgeParent::sIndirectLayerTrees.begin();
-       it != CompositorBridgeParent::sIndirectLayerTrees.end(); it++) {
-    CompositorBridgeParent::LayerTreeState& lts = it->second;
-    if (lts.mParent && lts.mContentCompositorBridgeParent == this) {
-      lts.mParent->NotifyChildCreated(child);
-      *aOptions = lts.mParent->GetOptions();
-      return IPC_OK();
-    }
-  }
-  return IPC_FAIL_NO_REASON(this);
-}
-
 mozilla::ipc::IPCResult
 ContentCompositorBridgeParent::RecvMapAndNotifyChildCreated(
-    const LayersId& child, const base::ProcessId& pid,
-    CompositorOptions* aOptions) {
+    const LayersId& child, const LayersId& embedderId,
+    const base::ProcessId& pid, CompositorOptions* aOptions) {
   // This can only be called from the browser process, as the mapping
   // ensures proper window ownership of layer trees.
   return IPC_FAIL_NO_REASON(this);
@@ -237,15 +249,16 @@ ContentCompositorBridgeParent::RecvCheckAndClearWRDidRasterize(
 
   // Forward to the parent compositor which owns the renderer
   RefPtr<wr::WebRenderAPI> api;
-  {
-    StaticMonitorAutoLock lock(CompositorBridgeParent::sIndirectLayerTreesLock);
-    LayersId rootId = state->mParent->RootLayerTreeId();
-    const CompositorBridgeParent::LayerTreeState& rootState =
-        CompositorBridgeParent::sIndirectLayerTrees[rootId];
-    if (rootState.mWrBridge) {
-      api = rootState.mWrBridge->GetWebRenderAPI();
-    }
-  }
+  CompositorBridgeParent::WithIndirectLayerTreesLock(
+      [&](const StaticMonitorAutoLock& aProofOfLock) {
+        LayersId rootId = state->mParent->RootLayerTreeId();
+        const CompositorBridgeParent::LayerTreeState& rootState =
+            CompositorBridgeParent::EnsureLayerTreeStateUnderLock(rootId,
+                                                                  aProofOfLock);
+        if (rootState.mWrBridge) {
+          api = rootState.mWrBridge->GetWebRenderAPI();
+        }
+      });
 
   if (api) {
     *aDidRasterize = api->CheckAndClearDidRasterize();
@@ -256,9 +269,9 @@ ContentCompositorBridgeParent::RecvCheckAndClearWRDidRasterize(
 
 void ContentCompositorBridgeParent::DidCompositeLocked(
     LayersId aId, const VsyncId& aVsyncId, TimeStamp& aCompositeStart,
-    TimeStamp& aCompositeEnd) {
-  CompositorBridgeParent::sIndirectLayerTreesLock.AssertCurrentThreadOwns();
-  if (CompositorBridgeParent::sIndirectLayerTrees[aId].mWrBridge) {
+    TimeStamp& aCompositeEnd, const StaticMonitorAutoLock& aProofOfLock) {
+  if (CompositorBridgeParent::EnsureLayerTreeStateUnderLock(aId, aProofOfLock)
+          .mWrBridge) {
     MOZ_ASSERT(false);  // this should never get called for a WR compositor
   }
 }

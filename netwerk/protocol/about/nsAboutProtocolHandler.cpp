@@ -153,7 +153,7 @@ nsAboutProtocolHandler::NewChannel(nsIURI* uri, nsILoadInfo* aLoadInfo,
 
   MOZ_DIAGNOSTIC_ASSERT(
       safeForUntrustedContent ||
-          (flags & (nsIAboutModule::URI_CAN_LOAD_IN_CHILD |
+          (flags & (nsIAboutModule::URI_IS_ERROR_PAGE |
                     nsIAboutModule::URI_MUST_LOAD_IN_CHILD)) == 0,
       "Only unprivileged content should be loaded in child processes. (Did "
       "you forget to add URI_SAFE_FOR_UNTRUSTED_CONTENT to your about: "
@@ -351,6 +351,29 @@ bool nsNestedAboutURI::Deserialize(const mozilla::ipc::URIParams& aParams) {
     mBaseURI = DeserializeURI(*params.baseURI());
   }
   return true;
+}
+
+bool nsNestedAboutURI::IsValidInnerURI(nsIURI* aInnerURI) {
+  if (!Scheme().EqualsLiteral("about")) {
+    return false;
+  }
+
+  if (!NS_IsContentAccessibleAboutURI(this)) {
+    return false;
+  }
+
+  nsAutoCString expectedSpec;
+  if (NS_FAILED(GetPathQueryRef(expectedSpec))) {
+    return false;
+  }
+  expectedSpec.InsertLiteral("moz-safe-about:", 0);
+
+  nsAutoCString innerSpec;
+  if (NS_FAILED(aInnerURI->GetAsciiSpec(innerSpec))) {
+    return false;
+  }
+
+  return innerSpec == expectedSpec;
 }
 
 // nsSimpleURI

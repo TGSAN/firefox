@@ -85,8 +85,8 @@ pane-appearance-title = Appearance
 pane-downloads-title2 = Downloads
   .title = Downloads
 
-pane-downloads2 =
-    .heading = { pane-downloads-title2 }
+pane-downloads3 =
+    .heading = Downloads
 
 pane-accessibility-title = Accessibility
   .title = { pane-accessibility-title }
@@ -94,8 +94,8 @@ pane-accessibility-title = Accessibility
 pane-languages-title2 = Languages
   .title = Languages
 
-preferences-languages-header2 =
-    .heading = { pane-languages-title2 }
+preferences-languages-header3 =
+    .heading = Languages
 
 settings-pane-labs-title2 = { -firefoxlabs-brand-name }
   .title = { -firefoxlabs-brand-name }
@@ -200,6 +200,7 @@ windows-launch-on-login =
     .accesskey = O
 windows-launch-on-login-disabled = This preference has been disabled in Windows. To change, visit <a data-l10n-name="startup-link">Startup Apps</a> in System settings.
 
+# Option to also opens a new tab, in addition to restoring previous tabs and windows
 windows-launch-on-login-open-new-tab =
     .label = Also open a new tab
     .accesskey = n
@@ -1244,6 +1245,13 @@ containers-new-tab-check2 =
     .label = Select a container for each new tab
     .accesskey = S
     .description = This will open the containers menu every time you press the open new tab button.
+
+# Checkbox in the Containers settings. By default, when a link is opened from
+# another application, Firefox tries to pick a matching container for it. When
+# this checkbox is checked, such links always open outside of any container.
+containers-external-links-check =
+    .label = Don’t use containers for links opened from external apps
+    .accesskey = D
 
 containers-settings-button2 =
     .title = Settings
@@ -2421,8 +2429,8 @@ motion-and-link-group =
 
 ## AI controls page
 
-preferences-ai-controls-header2 =
-    .heading = { pane-ai-controls-title2 }
+preferences-ai-controls-header3 =
+    .heading = AI controls
 
 preferences-ai-controls-description = You always have a choice in { -brand-short-name }, including whether to use features enhanced with AI. More controls coming soon.
 

@@ -243,8 +243,7 @@ void js::gc::GCRuntime::traceRuntimeForMajorGC(JSTracer* trc,
     // Trace incoming cross compartment edges from uncollected compartments,
     // skipping gray edges which are traced later.
     gcstats::AutoPhase ap(stats(), gcstats::PhaseKind::MARK_CCWS);
-    Compartment::traceIncomingCrossCompartmentEdgesForZoneGC(
-        trc, Compartment::NonGrayEdges);
+    traceIncomingCrossCompartmentEdgesForZoneGC(trc, NonGrayEdges);
   }
 
   traceRuntimeCommon(trc, MarkRuntime);
@@ -261,6 +260,30 @@ void js::gc::GCRuntime::traceRuntimeForMajorGC(JSTracer* trc,
   // incorrectly" after enough allocation triggered a compacting GC).
   WJTraceRoots(trc, nullptr);
 #endif
+}
+
+void js::gc::GCRuntime::traceIncomingCrossCompartmentEdgesForZoneGC(
+    JSTracer* trc, gc::EdgeSelector whichEdges) {
+  MOZ_ASSERT(JS::RuntimeHeapIsMajorCollecting());
+
+  for (ZonesIter zone(trc->runtime(), SkipAtoms); !zone.done(); zone.next()) {
+    if (zone->isCollectingFromAnyThread()) {
+      continue;
+    }
+
+    for (CompartmentsInZoneIter c(zone); !c.done(); c.next()) {
+      c->traceWrapperTargetsInCollectedZones(trc, whichEdges);
+    }
+
+    if (atomsZone()->isGCMarking()) {
+      zone->traceIncomingSymbolEdgesForZoneGC(trc, whichEdges);
+    }
+  }
+
+  // Currently we trace all debugger edges as black.
+  if (whichEdges != gc::GrayEdges) {
+    DebugAPI::traceCrossCompartmentEdges(trc);
+  }
 }
 
 void js::gc::GCRuntime::traceRuntimeForMinorGC(JSTracer* trc,

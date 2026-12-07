@@ -448,7 +448,6 @@ class ThreadedDriver : public GraphDriver {
                  uint32_t aSampleRate);
 
   void EnsureNextIteration() override;
-  void Start() override;
   MOZ_CAN_RUN_SCRIPT void Shutdown() override;
   /**
    * Runs main control loop on the graph thread. Normally a single invocation
@@ -467,6 +466,7 @@ class ThreadedDriver : public GraphDriver {
   bool ThreadRunning() const override { return mThreadRunning; }
 
  protected:
+  void StartThread(uint32_t aStackSize);
   /* Waits until it's time to process more data. */
   void WaitForNextIteration();
   /* Return the implementation-dependent time that the ThreadedDriver should
@@ -499,6 +499,7 @@ class SystemClockDriver final : public ThreadedDriver {
   SystemClockDriver(GraphInterface* aGraphInterface,
                     GraphDriver* aPreviousDriver, uint32_t aSampleRate);
   virtual ~SystemClockDriver();
+  void Start() override;
   SystemClockDriver* AsSystemClockDriver() override { return this; }
   const SystemClockDriver* AsSystemClockDriver() const override { return this; }
   const TimeStamp& IterationTimeStamp() const {
@@ -524,6 +525,7 @@ class OfflineClockDriver final : public ThreadedDriver {
  public:
   OfflineClockDriver(GraphInterface* aGraphInterface, uint32_t aSampleRate);
   virtual ~OfflineClockDriver();
+  void Start() override;
   OfflineClockDriver* AsOfflineClockDriver() override { return this; }
   const OfflineClockDriver* AsOfflineClockDriver() const override {
     return this;
@@ -694,18 +696,23 @@ class AudioCallbackDriver final : public GraphDriver,
   /* Start the cubeb stream */
   bool StartStream();
   friend class MediaTrackGraphInitThreadRunnable;
+  void QueueInitOp();
   void Init(const nsCString& aStreamName);
   void SetCubebStreamName(const nsCString& aStreamName);
   void Stop();
   /* After the requested input processing params has changed, this applies them
    * on the cubeb stream. */
   void SetInputProcessingParams(AudioInputProcessingParamsRequest aRequest);
-  /* Calls FallbackToSystemClockDriver() if in FallbackDriverState::None.
+  /* If in FallbackDriverState::None, create the mFallback driver and start its
+   * SystemClockDriver.
    * Returns Ok(true) if the fallback driver was started, or the old
    * FallbackDriverState in an Err otherwise. */
   Result<bool, FallbackDriverState> TryStartingFallbackDriver();
-  /* Fall back to a SystemClockDriver using a normal thread. If needed, the
-   * graph will try to re-open an audio stream later. */
+  /* Create the mFallback driver with a SystemClockDriver to use a normal
+   * thread.  Start() should be called on the returned FallbackWrapper, when
+   * ready to hand over control of the graph.  If needed, the fallback graph
+   * wrapper will try to re-open an audio stream later. */
+  [[nodiscard]] RefPtr<FallbackWrapper> CreateFallbackSystemClockDriver();
   void FallbackToSystemClockDriver();
   /* Called by the fallback driver when it has fully stopped, after finishing
    * its last iteration. If it stopped after the audio stream started, aState
@@ -731,7 +738,8 @@ class AudioCallbackDriver final : public GraphDriver,
    * call back with a number of frames lower than one block (128 frames), so we
    * need to keep at most two block in the SpillBuffer, because we always round
    * up to block boundaries during an iteration.
-   * This is only ever accessed on the audio callback thread. */
+   * Initialized before starting the cubeb stream and then accessed from
+   * cubeb callbacks. */
   SpillBuffer<AudioDataValue, WEBAUDIO_BLOCK_SIZE * 2> mScratchBuffer;
   /* Wrapper to ensure we write exactly the number of frames we need in the
    * audio buffer cubeb passes us. This is only ever accessed on the audio
@@ -741,8 +749,12 @@ class AudioCallbackDriver final : public GraphDriver,
   // we hold a strong reference on its behalf.
   RefPtr<CubebUtils::CubebHandle> mCubeb;
   /* cubeb stream for this graph. This is non-null after a successful
-   * cubeb_stream_init(). CubebOperation thread only. */
-  nsAutoRef<cubeb_stream> mAudioStream;
+   * cubeb_stream_init(). Written and read on the CubebOperation thread only,
+   * except for AudioOutputLatency(), which reads it from the main thread.
+   * Behind a lock because of that cross-thread read; never touched by the
+   * real-time audio callback thread. */
+  DataMutex<nsAutoRef<cubeb_stream>> mAudioStream{
+      "AudioCallbackDriver::mAudioStream"};
   /* The number of input channels from cubeb. Set before opening cubeb. If it is
    * zero then the driver is output-only. */
   const uint32_t mInputChannelCount;

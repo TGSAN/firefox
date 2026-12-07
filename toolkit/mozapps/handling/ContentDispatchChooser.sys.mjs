@@ -153,7 +153,7 @@ export class nsContentDispatchChooser {
    * protocol navigation.
    */
   async _prompt(aHandler, aPrincipal, aHasPermission, aBrowsingContext, aURI) {
-    let shouldOpenHandler = false;
+    let shouldOpenHandler = aHasPermission;
     let resetHandlerChoice = false;
     let updateHandlerData = false;
 
@@ -315,7 +315,7 @@ export class nsContentDispatchChooser {
 
     let key = this._getSkipProtoDialogPermissionKey(type);
     return (
-      Services.perms.testPermissionFromPrincipal(aPrincipal, key) ===
+      Services.perms.testExactPermissionFromPrincipal(aPrincipal, key) ===
       Services.perms.ALLOW_ACTION
     );
   }

@@ -5,7 +5,9 @@
 #include "nsDragService.h"
 #include "nsDragServiceWayland.h"
 #include "AsyncClipboardRequest.h"
-#include "FileTransferPortal.h"
+#ifdef MOZ_ENABLE_DBUS
+#  include "FileTransferPortal.h"
+#endif
 
 using namespace mozilla;
 using namespace mozilla::widget;
@@ -151,11 +153,13 @@ static GUniquePtr<char*> GetURIs(const gchar* aData, int aLength) {
 }
 
 static GUniquePtr<char*> GetURIsFromPortal(const gchar* aData, int aLength) {
+#ifdef MOZ_ENABLE_DBUS
   nsCString data(nsDependentCString(aData, aLength));
   if (widget::FileTransferPortal* portal =
           widget::FileTransferPortal::GetPortal()) {
     return GUniquePtr<char*>(portal->RetrieveFilesSync(data.get()));
   }
+#endif
   return nullptr;
 }
 
@@ -219,7 +223,7 @@ bool nsDragSessionWayland::DragDataReceived(ClipboardData& aData,
       LOGDRAGSERVICE("  failed to extract uri-list data!");
       return false;
     }
-    dragData = new DragData(aTarget, std::move(uriList));
+    dragData = MakeRefPtr<DragData>(aTarget, std::move(uriList));
     LOGDRAGSERVICE("  TargetDataReceived(): FILE PORTAL data, MIME %s",
                    GUniquePtr<gchar>(gdk_atom_name(aTarget)).get());
   } else if (aTarget == sTextUriListTypeAtom) {
@@ -231,10 +235,10 @@ bool nsDragSessionWayland::DragDataReceived(ClipboardData& aData,
       LOGDRAGSERVICE("  failed to extract uri-list data!");
       return false;
     }
-    dragData = new DragData(aTarget, std::move(uriList));
+    dragData = MakeRefPtr<DragData>(aTarget, std::move(uriList));
   } else {
     auto span = aData.AsSpan();
-    dragData = new DragData(aTarget, span.data(), span.Length());
+    dragData = MakeRefPtr<DragData>(aTarget, span.data(), span.Length());
     LOGDRAGSERVICE("  TargetDataReceived(): plain data, MIME %s len = %d",
                    GUniquePtr<gchar>(gdk_atom_name(aTarget)).get(),
                    (int)span.Length());

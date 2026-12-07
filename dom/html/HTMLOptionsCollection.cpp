@@ -7,6 +7,7 @@
 #include "mozilla/dom/HTMLOptionElement.h"
 #include "mozilla/dom/HTMLOptionsCollectionBinding.h"
 #include "mozilla/dom/HTMLSelectElement.h"
+#include "nsContentUtils.h"
 
 namespace mozilla::dom {
 
@@ -42,22 +43,23 @@ static bool MatchOption(Element* aElement, int32_t aNamespaceID, nsAtom* aAtom,
   return HTMLOptionsCollection::IsValidOption(*option, *root);
 }
 
-HTMLOptionsCollection::HTMLOptionsCollection(HTMLSelectElement* aRoot,
-                                             bool aFromParser)
+HTMLOptionsCollection::HTMLOptionsCollection(HTMLSelectElement* aRoot)
     : ContentList(aRoot, MatchOption, nullptr, aRoot,
                   /* aDeep = */ true, /* aMatchAtom = */ nullptr,
                   /* aMatchNameSpaceId = */ kNameSpaceID_None,
                   /* aFuncMayDependOnAttr = */ false,
-                  /* aLiveList = */ true, aFromParser) {}
+                  /* aLiveList = */ true) {}
 
 HTMLSelectElement* HTMLOptionsCollection::Select() const {
-  return static_cast<HTMLSelectElement*>(mRootNode);
+  return static_cast<HTMLSelectElement*>(mRootNode.get());
 }
 
 nsresult HTMLOptionsCollection::GetOptionIndex(Element* aOption,
                                                int32_t aStartIndex,
                                                bool aForward, int32_t* aIndex) {
-  BringSelfUpToDate(true);
+  MOZ_ASSERT(!nsContentUtils::IsSafeToRunScript(),
+             "Callers must hold a script blocker");
+  BringSelfUpToDate();
 
   // NOTE: aIndex shouldn't be set if the returned value isn't NS_OK.
   int32_t index;
@@ -91,16 +93,19 @@ JSObject* HTMLOptionsCollection::WrapObject(JSContext* aCx,
 }
 
 void HTMLOptionsCollection::SetLength(uint32_t aLength, ErrorResult& aError) {
-  Select()->SetLength(aLength, aError);
+  RefPtr<HTMLSelectElement> select = Select();
+  select->SetLength(aLength, aError);
 }
 
 void HTMLOptionsCollection::IndexedSetter(uint32_t aIndex,
                                           HTMLOptionElement* aOption,
                                           ErrorResult& aError) {
+  RefPtr<HTMLSelectElement> select = Select();
+
   // if the new option is null, just remove this option.  Note that it's safe
   // to pass a too-large aIndex in here.
   if (!aOption) {
-    Select()->Remove(aIndex);
+    select->Remove(aIndex);
 
     // We're done.
     return;
@@ -119,7 +124,7 @@ void HTMLOptionsCollection::IndexedSetter(uint32_t aIndex,
   NS_ASSERTION(aIndex <= mElements.Length(), "SetLength lied");
 
   if (aIndex == mElements.Length()) {
-    Select()->AppendChild(*aOption, aError);
+    select->AppendChild(*aOption, aError);
     return;
   }
 
@@ -150,9 +155,13 @@ void HTMLOptionsCollection::SetSelectedIndex(int32_t aSelectedIndex) {
 void HTMLOptionsCollection::Add(
     const HTMLOptionElementOrHTMLOptGroupElement& aElement,
     const Nullable<HTMLElementOrLong>& aBefore, ErrorResult& aError) {
-  Select()->Add(aElement, aBefore, aError);
+  RefPtr<HTMLSelectElement> select = Select();
+  select->Add(aElement, aBefore, aError);
 }
 
-void HTMLOptionsCollection::Remove(int32_t aIndex) { Select()->Remove(aIndex); }
+void HTMLOptionsCollection::Remove(int32_t aIndex) {
+  RefPtr<HTMLSelectElement> select = Select();
+  select->Remove(aIndex);
+}
 
 }  // namespace mozilla::dom

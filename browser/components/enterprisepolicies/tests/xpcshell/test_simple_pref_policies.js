@@ -631,9 +631,83 @@ const POLICIES_TESTS = [
       },
     },
     lockedPrefs: {
-      "browser.newtabpage.activity-stream.feeds.system.topstories": false,
       "browser.newtabpage.activity-stream.feeds.section.topstories": false,
       "browser.newtabpage.activity-stream.showSponsored": false,
+    },
+  },
+
+  // POLICY: FirefoxHome (Weather sets both the legacy and Nova prefs)
+  {
+    policies: {
+      FirefoxHome: {
+        Weather: false,
+        Locked: true,
+      },
+    },
+    lockedPrefs: {
+      "browser.newtabpage.activity-stream.showWeather": false,
+      "browser.newtabpage.activity-stream.widgets.weather.enabled": false,
+    },
+  },
+
+  // POLICY: FirefoxHome (locking both sponsored settings locks the parent
+  // "Support Firefox" toggle to their combined value)
+  {
+    policies: {
+      FirefoxHome: {
+        SponsoredTopSites: false,
+        SponsoredStories: false,
+        Locked: true,
+      },
+    },
+    lockedPrefs: {
+      "browser.newtabpage.activity-stream.showSponsoredCheckboxes": false,
+    },
+  },
+
+  // POLICY: FirefoxHome->Widgets (Enabled honors Locked)
+  // Must run before the Locked entry below, which locks the same prefs.
+  {
+    policies: {
+      FirefoxHome: {
+        Widgets: {
+          Enabled: false,
+        },
+      },
+    },
+    unlockedPrefs: {
+      "browser.newtabpage.activity-stream.widgets.enabled": false,
+    },
+  },
+
+  // POLICY: FirefoxHome->Widgets
+  {
+    policies: {
+      FirefoxHome: {
+        Widgets: {
+          Enabled: true,
+          Blocked: ["crossword"],
+        },
+        Locked: true,
+      },
+    },
+    lockedPrefs: {
+      "browser.newtabpage.activity-stream.widgets.enabled": true,
+      "browser.newtabpage.activity-stream.widgets.crossword.enabled": false,
+    },
+  },
+
+  // POLICY: FirefoxHome->Widgets (Blocked locks even without Locked)
+  {
+    policies: {
+      FirefoxHome: {
+        Widgets: {
+          Blocked: ["stocks"],
+        },
+      },
+    },
+    lockedPrefs: {
+      "browser.newtabpage.activity-stream.widgets.stocks.enabled": false,
     },
   },
 
@@ -861,6 +935,7 @@ const POLICIES_TESTS = [
       },
     },
     lockedPrefs: {
+      "media.videocontrols.picture-in-picture.enabled": false,
       "media.videocontrols.picture-in-picture.video-toggle.enabled": false,
     },
   },

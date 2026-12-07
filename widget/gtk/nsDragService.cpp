@@ -3,11 +3,9 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "nsDragService.h"
+#include "nsDragServiceGtk.h"
 #ifdef MOZ_WAYLAND
 #  include "nsDragServiceWayland.h"
-#endif
-#ifdef MOZ_X11
-#  include "nsDragServiceX11.h"
 #endif
 #include "nsArrayUtils.h"
 #include "nsComponentManagerUtils.h"
@@ -643,7 +641,7 @@ already_AddRefed<nsDragService> nsDragService::GetInstance() {
     return nullptr;
   }
   if (!sDragServiceInstance) {
-    sDragServiceInstance = new nsDragService();
+    sDragServiceInstance = MakeRefPtr<nsDragService>();
     ClearOnShutdown(&sDragServiceInstance);
   }
 
@@ -653,26 +651,21 @@ already_AddRefed<nsDragService> nsDragService::GetInstance() {
 
 nsDragService::nsDragService() {
 #ifdef MOZ_WAYLAND
-  if (GdkIsWaylandDisplay()) {
-    mContext = new RetrievalContextWayland(/* aIsDragContext */ true);
+  if (StaticPrefs::widget_wayland_native_data_session_AtStartup() &&
+      GdkIsWaylandDisplay()) {
+    mContext = MakeRefPtr<RetrievalContextWayland>(/* aIsDragContext */ true);
   }
 #endif
 }
 
 already_AddRefed<nsIDragSession> nsDragService::CreateDragSession() {
 #ifdef MOZ_WAYLAND
-  if (widget::GdkIsWaylandDisplay()) {
-    RefPtr<nsIDragSession> session = new nsDragSessionWayland();
-    return session.forget();
+  if (StaticPrefs::widget_wayland_native_data_session_AtStartup() &&
+      widget::GdkIsWaylandDisplay()) {
+    return MakeAndAddRef<nsDragSessionWayland>();
   }
 #endif
-#ifdef MOZ_X11
-  if (widget::GdkIsX11Display()) {
-    RefPtr<nsIDragSession> session = new nsDragSessionX11();
-    return session.forget();
-  }
-#endif
-  return nullptr;
+  return MakeAndAddRef<nsDragSessionGtk>();
 }
 
 // nsIObserver
@@ -1572,6 +1565,14 @@ void nsDragSession::SourceEndDragSession(GdkDragContext* aContext,
                                          gint aResult) {
   LOGDRAGSERVICE("SourceEndDragSession(%p) result %s\n", aContext,
                  kGtkDragResults[aResult]);
+
+  // GTK drops its last reference right after drag-end, so reset ours now.
+  //
+  // Clearing only from EndDragSessionImpl is not enough (bug 2058661): that
+  // runs from an async runnable, by which point the pointer already dangles.
+  if (mSourceWindow) {
+    mSourceWindow->SetDragSource(nullptr);
+  }
 
   // this just releases the list of data items that we provide
   mSourceDataItems = nullptr;
@@ -2550,6 +2551,14 @@ gboolean nsDragSession::Schedule(UniquePtr<DragTask> aTask) {
     // from mTaskSource.
     mTaskSource = g_timeout_add_full(G_PRIORITY_HIGH, 0,
                                      RunScheduledTaskCallback, this, nullptr);
+  }
+
+  // We need to reply to drag_motion event on Wayland immediately,
+  // see Bug 1730203.
+  if (widget::GdkIsWaylandDisplay() &&
+      mNextScheduledTask->mType == eDragTaskMotion) {
+    UpdateDragAction();
+    ReplyToDragMotion();
   }
 
   return TRUE;

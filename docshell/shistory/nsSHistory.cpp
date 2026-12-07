@@ -1308,6 +1308,15 @@ nsSHistory::EvictAllDocumentViewers() {
   return NS_OK;
 }
 
+static bool CanRestoreFrameLoader(nsFrameLoader* aFrameLoader) {
+  if (!aFrameLoader->IsRemoteFrame()) {
+    return true;
+  }
+  BrowserParent* browserParent = aFrameLoader->GetBrowserParent();
+  return browserParent && browserParent->CanSend() &&
+         !browserParent->IsDestroyed();
+}
+
 MOZ_CAN_RUN_SCRIPT
 static void FinishRestore(CanonicalBrowsingContext* aBrowsingContext,
                           nsDocShellLoadState* aLoadState,
@@ -1326,7 +1335,7 @@ static void FinishRestore(CanonicalBrowsingContext* aBrowsingContext,
   nsCOMPtr<nsFrameLoaderOwner> frameLoaderOwner =
       do_QueryInterface(aBrowsingContext->GetEmbedderElement());
   if (frameLoaderOwner && aFrameLoader->GetMaybePendingBrowsingContext() &&
-      indexOfHistoryLoad >= 0) {
+      CanRestoreFrameLoader(aFrameLoader) && indexOfHistoryLoad >= 0) {
     RefPtr<BrowsingContextWebProgress> webProgress =
         aBrowsingContext->GetWebProgress();
     if (webProgress) {
@@ -1620,13 +1629,15 @@ bool nsSHistory::MaybeCheckUnloadingIsCanceled(
   windowGlobalParent->CheckIfUnloadingIsCanceledForTraversable(
       maybeInterceptedLoadState, action,
       [action, loadResults = CopyableTArray(aLoadResults), windowGlobalParent,
-       aResolver = std::move(aResolver), id = traversable->Id(),
-       maybeInterceptedLoadState](
+       aResolver = std::move(aResolver), maybeInterceptedLoadState,
+       traversableId = traversable->Id(),
+       contentParent = RefPtr{traversable->GetContentParent()}](
           nsIDocumentViewer::PermitUnloadResult aResult) mutable {
         if (aResult != nsIDocumentViewer::PermitUnloadResult::eContinue) {
-          loadResults.RemoveElementsBy([id](const auto& result) {
-            return result.mBrowsingContext->Id() == id;
-          });
+          loadResults.RemoveElementsBy(
+              [id = traversableId](const auto& result) {
+                return result.mBrowsingContext->Id() == id;
+              });
 
           aResolver(loadResults, aResult);
           return;
@@ -1634,8 +1645,8 @@ bool nsSHistory::MaybeCheckUnloadingIsCanceled(
 
         // If we didn't intercept the navigation, the load state wasn't used so
         // we can take it out of pending.
-        if (ContentParent* cp = windowGlobalParent->GetContentParent()) {
-          RefPtr clearedPendingState = cp->TakePendingLoadStateForId(
+        if (contentParent) {
+          RefPtr clearedPendingState = contentParent->TakePendingLoadStateForId(
               maybeInterceptedLoadState->GetLoadIdentifier());
           MOZ_DIAGNOSTIC_ASSERT(!clearedPendingState ||
                                 clearedPendingState ==
@@ -2553,7 +2564,11 @@ mozilla::dom::SessionHistoryEntry* nsSHistory::FindAdjacentEntryFor(
       FindParent(ancestors, static_cast<SessionHistoryEntry*>(nextEntry.get()));
   if (foundParent) {
     for (const auto& child : foundParent->Children()) {
-      if (child && child->DocshellID() == aEntry->DocshellID()) {
+      // As in the ancestors-empty case above, if mEntries has duplicates
+      // (see bug 2042897) the adjacent entry can resolve back to aEntry itself;
+      // returning it would make callers loop forever, so skip it.
+      if (child && child != aEntry &&
+          child->DocshellID() == aEntry->DocshellID()) {
         return child;
       }
     }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "CacheCrypto.h"
 #include "CacheFileChunk.h"
 #include "CacheFileInputStream.h"
 #include "CacheFileOutputStream.h"
@@ -560,6 +561,10 @@ nsresult CacheFile::OnFileOpened(CacheFileHandle* aHandle, nsresult aResult) {
         // The entry was initialized as createNew, don't try to read metadata.
         mMetadata->SetHandle(mHandle);
 
+        // Set up encryption before any cached chunk is flushed below, so the
+        // chunks are written with the entry's salt.
+        SetupEncryption();
+
         // Write all cached chunks, otherwise they may stay unwritten.
         for (auto iter = mCachedChunks.Iter(); !iter.Done(); iter.Next()) {
           uint32_t idx = iter.Key();
@@ -648,6 +653,12 @@ nsresult CacheFile::OnMetadataRead(nsresult aResult) {
         } else {
           PreloadChunks(0);
         }
+      }
+
+      if (isNew) {
+        // A brand-new disk entry: enable encryption (and generate its salt)
+        // when the feature is on, before any data is written.
+        SetupEncryption();
       }
 
       InitIndexEntry();
@@ -1498,6 +1509,9 @@ nsresult CacheFile::GetChunkLocked(uint32_t aIndex, ECallerType aCaller,
          chunk.get(), this));
 
     // Read the chunk from the disk
+    if (mMetadata->IsEncrypted()) {
+      chunk->SetEncrypted();
+    }
     rv = chunk->Read(mHandle,
                      std::min(static_cast<uint32_t>(mDataSize - off),
                               static_cast<uint32_t>(kChunkSize)),
@@ -1773,6 +1787,9 @@ nsresult CacheFile::DeactivateChunk(CacheFileChunk* aChunk) {
 
       mDataIsDirty = true;
 
+      if (mMetadata->IsEncrypted()) {
+        chunk->SetEncrypted();
+      }
       rv = chunk->Write(mHandle, this);
       if (NS_FAILED(rv)) {
         LOG(
@@ -2130,16 +2147,12 @@ void CacheFile::RemoveOutput(CacheFileOutputStream* aOutput, nsresult aStatus) {
 
   mOutput = nullptr;  // XXX should this be after NotifyCloseListener?
 
-  // Cancel all queued chunk and update listeners that cannot be satisfied
-  NotifyListenersAboutOutputRemoval();
-
-  if (!mMemoryOnly) WriteMetadataIfNeededLocked();
+  bool failed = NS_FAILED(aStatus) && aStatus != NS_BASE_STREAM_CLOSED;
 
   // Make sure the CacheFile status is set to a failure when the output stream
   // is closed with a fatal error.  This way we propagate correctly and w/o any
   // windows the failure state of this entry to end consumers.
-  if (NS_SUCCEEDED(mStatus) && NS_FAILED(aStatus) &&
-      aStatus != NS_BASE_STREAM_CLOSED) {
+  if (NS_SUCCEEDED(mStatus) && failed) {
     if (aOutput->IsAlternativeData()) {
       MOZ_ASSERT(mAltDataOffset != -1);
       // If there is no alt-data input stream truncate only alt-data, otherwise
@@ -2170,6 +2183,25 @@ void CacheFile::RemoveOutput(CacheFileOutputStream* aOutput, nsresult aStatus) {
     } else {
       SetError(aStatus);
     }
+  }
+
+  // Propagate the failure to alt-data readers.
+  if (failed && aOutput->IsAlternativeData() && NS_FAILED(mStatus)) {
+    for (CacheFileInputStream* input : mInputs) {
+      if (input->IsAlternativeData()) {
+        // Closing may drop the last outside reference to an input; keep it
+        // alive until the lock is released so RemoveInput() isn't reentered.
+        ReleaseOutsideLock(RefPtr<nsIInputStream>(input));
+        input->CloseWithStatusLocked(mStatus);
+      }
+    }
+  }
+
+  // Cancel all queued chunk and update listeners that cannot be satisfied
+  NotifyListenersAboutOutputRemoval();
+
+  if (!mMemoryOnly) {
+    WriteMetadataIfNeededLocked();
   }
 
   // Notify close listener as the last action
@@ -2508,6 +2540,36 @@ void CacheFile::SetError(nsresult aStatus) {
       CacheFileIOManager::DoomFile(mHandle, nullptr);
     }
   }
+}
+
+void CacheFile::SetupEncryption() {
+  AssertOwnsLock();
+
+  // Only brand-new, disk-backed entries with no data yet are marked: this fixes
+  // an entry's encryption state at creation and never flips an existing
+  // plaintext entry. Existing entries read from disk carry their flag in the
+  // metadata header. The cipher uses a per-block random nonce and a per-block
+  // derived key, so no per-entry key material needs to be generated here.
+  if (mMemoryOnly || !mMetadata || mMetadata->IsEncrypted() || mDataSize != 0) {
+    return;
+  }
+
+  if (!CacheCrypto::IsActive()) {
+    if (CacheCrypto::IsEnabled()) {
+      // Fail closed: encryption is enabled but no usable cipher is available
+      // (e.g. NSS or key load failed). Never write the entry as plaintext --
+      // mark it errored so it is doomed instead of persisted or served.
+      LOG(
+          ("CacheFile::SetupEncryption() - encryption enabled but no cipher "
+           "available, failing entry [this=%p]",
+           this));
+      SetError(NS_ERROR_NOT_AVAILABLE);
+    }
+    // Otherwise encryption is off and a plaintext entry is intended.
+    return;
+  }
+
+  mMetadata->SetEncrypted();
 }
 
 nsresult CacheFile::InitIndexEntry() {

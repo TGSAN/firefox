@@ -177,13 +177,18 @@ bool WasmGcObject::loadValue(JSContext* cx, Handle<WasmGcObject*> obj, jsid id,
     return false;
   }
 
-  // Temporary hack, (ref T) is not exposable to JS yet but some tests would
-  // like to access it so we erase (ref T) with eqref when loading. This is
-  // safe as (ref T) <: eqref and we're not in the writing case where we
-  // would need to perform a type check.
-  if (type.isTypeRef()) {
-    type = RefType::fromTypeCode(TypeCode::EqRef, true);
+#ifdef ENABLE_WASM_JSPI
+  // Temporary hack: We don't reject continuations in ValType::isExposable()
+  // because that is also used on the JSPI-internal paths that legitimately move
+  // continuations across the boundary. But we do want to generally disallow
+  // them from JS otherwise.
+  if (type.isTypeRef() &&
+      type.refType().hierarchy() == RefTypeHierarchy::Cont) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_VAL_TYPE);
+    return false;
   }
+#endif
 
   if (!type.isExposable()) {
     JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
@@ -266,15 +271,6 @@ size_t js::WasmArrayObject::sizeOfExcludingThis() const {
 /* static */
 void WasmArrayObject::obj_trace(JSTracer* trc, JSObject* object) {
   WasmArrayObject& arrayObj = object->as<WasmArrayObject>();
-  uint8_t* data = arrayObj.data_;
-
-  // data_ may be null if the array was only partially initialized due to OOM
-  // during createArrayOOL.
-  if (!data) {
-    MOZ_ASSERT(arrayObj.numElements_ == 0);
-    return;
-  }
-
   if (!arrayObj.isDataInline()) {
     OOLDataHeader* oolHeader = oolDataHeaderFromDataPointer(arrayObj.data_);
     OOLDataHeader* prior = oolHeader;
@@ -293,7 +289,8 @@ void WasmArrayObject::obj_trace(JSTracer* trc, JSObject* object) {
   uint32_t numElements = arrayObj.numElements_;
   uint32_t elemSize = arrayType.elementType().size();
   for (uint32_t i = 0; i < numElements; i++) {
-    AnyRef* elementPtr = reinterpret_cast<AnyRef*>(data + i * elemSize);
+    AnyRef* elementPtr =
+        reinterpret_cast<AnyRef*>(arrayObj.data_ + i * elemSize);
     TraceManuallyBarrieredEdge(trc, elementPtr, "wasm-array-element");
   }
 }

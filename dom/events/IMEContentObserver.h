@@ -157,6 +157,7 @@ class IMEContentObserver final : public nsStubMutationObserver,
     return mEditorBase == &aEditorBase;
   }
   bool IsEditorHandlingEventForComposition() const;
+  bool IsPreparingTextEditor() const;
   bool KeepAliveDuringDeactive() const {
     return mIMENotificationRequests &&
            mIMENotificationRequests->contains(
@@ -185,7 +186,7 @@ class IMEContentObserver final : public nsStubMutationObserver,
    * MaybeNotifyCompositionEventHandled() posts composition event handled
    * notification into the pseudo queue.
    */
-  void MaybeNotifyCompositionEventHandled();
+  void MaybeNotifyCompositionEventHandled(EventMessage);
 
   /**
    * Following methods are called when the editor:
@@ -196,6 +197,14 @@ class IMEContentObserver final : public nsStubMutationObserver,
   void OnEditActionHandled();
   void BeforeEditAction();
   void CancelEditAction();
+
+  /**
+   * Return true if this is initialized for design mode.
+   */
+  [[nodiscard]] bool IsForDesignMode() const {
+    return mRootEditableNodeOrTextControlElement &&
+           mRootEditableNodeOrTextControlElement->IsDocument();
+  }
 
   /**
    * Return an Element if and only if this instance is observing the element.
@@ -245,6 +254,8 @@ class IMEContentObserver final : public nsStubMutationObserver,
                       EditorBase& aEditorBase);
   void OnIMEReceivedFocus();
   void Clear();
+
+  dom::Element* ComputeRootElement(PresShell* aPresShell) const;
 
   /**
    * Return true if aElement is observed by this instance.

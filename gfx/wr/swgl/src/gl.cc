@@ -577,7 +577,11 @@ struct Texture {
 
   // Find the valid sampling bounds relative to the requested region
   IntRect sample_bounds(const IntRect& req, bool invertY = false) const {
-    IntRect bb = bounds().intersect(req) - req.origin();
+    IntRect bb = bounds().intersect(req);
+    if (bb.is_empty()) {
+      return IntRect();
+    }
+    bb = bb - req.origin();
     if (invertY) bb.invert_y(req.height());
     return bb;
   }
@@ -904,11 +908,12 @@ static void prepare_texture(Texture& t, const IntRect* skip = nullptr);
 
 template <typename S>
 static inline void init_filter(S* s, Texture& t) {
-  // If the width is not at least 2 pixels, then we can't safely sample the end
-  // of the row with a linear filter. In that case, just punt to using nearest
-  // filtering instead.
-  s->filter = t.width >= 2 ? gl_filter_to_texture_filter(t.mag_filter)
-                           : TextureFilter::NEAREST;
+  // If the width is not at least 2 pixel blocks, then we can't safely sample
+  // the end of the row with a linear filter. In that case, just punt to using
+  // nearest filtering instead.
+  int filterWidth = t.internal_format == GL_RGB_RAW_422_APPLE ? 4 : 2;
+  s->filter = t.width >= filterWidth ? gl_filter_to_texture_filter(t.mag_filter)
+                                     : TextureFilter::NEAREST;
 }
 
 template <typename S>

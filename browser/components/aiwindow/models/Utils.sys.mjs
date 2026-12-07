@@ -18,15 +18,24 @@ import {
 } from "resource://gre/modules/FxAccountsCommon.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
+const APIKEY_PREF = "browser.smartwindow.apiKey";
+export const MODEL_PREF = "browser.smartwindow.model";
+const ENDPOINT_PREF = "browser.smartwindow.endpoint";
+const CUSTOM_ENDPOINT_PREF = "browser.smartwindow.customEndpoint";
+const CUSTOM_MODEL_CHOICE_ID = "0";
+const GENERIC_MODEL_NAME = "generic";
+const MODEL_CHOICE_PREF = "browser.smartwindow.firstrun.modelChoice";
+
 const lazy = XPCOMUtils.declareLazy({
   RemoteSettings: "resource://services-settings/remote-settings.sys.mjs",
   getFxAccountsSingleton: "resource://gre/modules/FxAccounts.sys.mjs",
 });
 
-const APIKEY_PREF = "browser.smartwindow.apiKey";
-export const MODEL_PREF = "browser.smartwindow.model";
-const ENDPOINT_PREF = "browser.smartwindow.endpoint";
-const GENERIC_MODEL_NAME = "generic";
+/**
+ * The default endpoint used for preset models
+ */
+const DEFAULT_ENDPOINT =
+  "https://mlpa-prod-prod-mozilla.global.ssl.fastly.net/v1";
 
 /**
  * Default engine ID used for all AI Window features
@@ -82,8 +91,6 @@ export const MODEL_FEATURES = Object.freeze({
   REAL_TIME_CONTEXT_TAB: "real-time-context-tab",
   REAL_TIME_CONTEXT_MENTIONS: "real-time-context-mentions",
   MEMORIES_RELEVANT_CONTEXT: "memories-relevant-context",
-  DISABLE_TABLE_INSTRUCTIONS: "disable-table-instructions",
-  ENABLE_TABLE_INSTRUCTIONS: "enable-table-instructions",
 });
 
 /** @typedef {(typeof MODEL_FEATURES)[keyof typeof MODEL_FEATURES]} ModelFeature */
@@ -116,7 +123,7 @@ export const PURPOSES = Object.freeze({
  * Keep ui/test/browser/head.js MOCK_RS_RECORDS aligned with this table.
  */
 export const FEATURE_MAJOR_VERSIONS = Object.freeze({
-  [MODEL_FEATURES.CHAT]: 6,
+  [MODEL_FEATURES.CHAT]: 7,
   [MODEL_FEATURES.TITLE_GENERATION]: 1,
   [MODEL_FEATURES.CONVERSATION_STARTERS_SIDEBAR_SYSTEM]: 1,
   [MODEL_FEATURES.CONVERSATION_SUGGESTIONS_SIDEBAR_STARTER]: 2,
@@ -134,12 +141,10 @@ export const FEATURE_MAJOR_VERSIONS = Object.freeze({
   [MODEL_FEATURES.MEMORIES_MESSAGE_CLASSIFICATION_SYSTEM]: 1,
   [MODEL_FEATURES.MEMORIES_MESSAGE_CLASSIFICATION_USER]: 1,
   [MODEL_FEATURES.MEMORIES_RELEVANT_CONTEXT]: 2,
-  // real-time-context fragments and table-instructions fragments
+  // real-time-context fragments
   [MODEL_FEATURES.REAL_TIME_CONTEXT_DATE]: 1,
   [MODEL_FEATURES.REAL_TIME_CONTEXT_TAB]: 1,
   [MODEL_FEATURES.REAL_TIME_CONTEXT_MENTIONS]: 1,
-  [MODEL_FEATURES.ENABLE_TABLE_INSTRUCTIONS]: 1,
-  [MODEL_FEATURES.DISABLE_TABLE_INSTRUCTIONS]: 1,
 });
 
 /**
@@ -189,6 +194,29 @@ export function checkMajorVersion(recordVersion, comparisonVersion) {
   const parsed = parseVersion(recordVersion);
   return parsed && parsed.major == comparisonVersion;
 }
+
+/*
+ * Fallback model data - matches Remote Settings shape
+ * Used when Remote Settings lookup fails
+ */
+export const FALLBACK_MODELS = {
+  0: { model: "custom-model", ownerName: "", labelId: "custom" },
+  1: {
+    model: "gemini-3.1-flash-lite",
+    ownerName: "Google",
+    labelId: "fast",
+  },
+  2: {
+    model: "qwen3-235b-a22b-instruct-2507-maas",
+    ownerName: "Alibaba",
+    labelId: "allpurpose",
+  },
+  3: {
+    model: "gpt-oss-120b",
+    ownerName: "OpenAI",
+    labelId: "personal",
+  },
+};
 
 /**
  * Selects the main configuration for a feature based on version and model preferences.
@@ -352,6 +380,21 @@ export class openAIEngine {
   #flowId = null;
 
   /**
+   * Base URL for this engine instance. Resolved during build time from
+   * the selected model choice.
+   *
+   * @type {string | null}
+   */
+  #baseURL = null;
+
+  /**
+   * Resolved API key for this engine instance.
+   *
+   * @type {string | null}
+   */
+  #apiKey = null;
+
+  /**
    * Gets the Remote Settings client for AI window configurations.
    *
    * @returns {RemoteSettingsClient}
@@ -364,6 +407,13 @@ export class openAIEngine {
     const client = lazy.RemoteSettings(openAIEngine.RS_AI_WINDOW_COLLECTION, {
       bucketName: "main",
     });
+    client.on("sync", async () => {
+      try {
+        await refreshModelsDataCache();
+      } catch (e) {
+        console.error("Failed to refresh models cache on sync", e);
+      }
+    });
 
     openAIEngine._remoteClient = client;
     return client;
@@ -375,7 +425,37 @@ export class openAIEngine {
    * @returns {boolean} True if the endpoint pref has a user-set value.
    */
   static hasCustomEndpoint() {
-    return Services.prefs.prefHasUserValue(ENDPOINT_PREF);
+    return Services.prefs.prefHasUserValue(CUSTOM_ENDPOINT_PREF);
+  }
+
+  /**
+   * Whether the current engine instance uses a custom model endpoint.
+   *
+   * @returns {boolean}
+   */
+  get isCustomEndpoint() {
+    return this.#baseURL !== null && this.#baseURL !== openAIEngine.endpoint;
+  }
+
+  /**
+   * Returns the endpoint and API key for a model choice.
+   *
+   * @param {string} [modelChoiceId] - Selected model choice id
+   * @returns {{baseURL: string, apiKey: string}}
+   * @throws {Error} If the custom model choice is selected but not configured.
+   */
+  static resolveEndpointConfig(modelChoiceId) {
+    if (modelChoiceId === CUSTOM_MODEL_CHOICE_ID) {
+      const baseURL = Services.prefs.getStringPref(CUSTOM_ENDPOINT_PREF, "");
+      if (!baseURL) {
+        throw new Error("Custom model choice selected but not configured");
+      }
+      return {
+        baseURL,
+        apiKey: Services.prefs.getStringPref(APIKEY_PREF, ""),
+      };
+    }
+    return { baseURL: openAIEngine.endpoint, apiKey: "" };
   }
 
   /**
@@ -387,9 +467,19 @@ export class openAIEngine {
    * @param {string} options.purpose
    * @param {string|null} [options.flowId]
    * @param {string} options.feature
+   * @param {string} [options.baseURL] - Endpoint base URL
+   * @param {string} [options.apiKey] - API key for the endpoint
    * @returns {Promise<openAIEngine>}
    */
-  static async build({ model, serviceType, purpose, flowId, feature }) {
+  static async build({
+    model,
+    serviceType,
+    purpose,
+    flowId,
+    feature,
+    baseURL = openAIEngine.endpoint,
+    apiKey = "",
+  }) {
     const engine = new openAIEngine();
     const engineId = `${DEFAULT_ENGINE_ID}-${feature}-${model}`;
     engine.#engineId = engineId;
@@ -398,13 +488,17 @@ export class openAIEngine {
     engine.#serviceType = serviceType;
     engine.#purpose = purpose;
     engine.#flowId = flowId;
+    engine.#baseURL = baseURL;
+    engine.#apiKey = apiKey;
     engine.engineInstance = await openAIEngine.#createOpenAIEngine(
       engineId,
       serviceType,
       purpose,
       model,
       flowId,
-      feature
+      feature,
+      baseURL,
+      apiKey
     );
     return engine;
   }
@@ -445,13 +539,15 @@ export class openAIEngine {
   /**
    * Creates an OpenAI engine instance
    *
-   * @param {string} engineId     The identifier for the engine instance
-   * @param {string} serviceType  The type of message to be sent ("ai", "memories", "s2s")
-   * @param {string} purpose      The purpose of the request, used for telemetry tracking
-   * @param {string | null} modelId  The resolved model ID (already contains fallback logic)
-   * @param {string | null} flowId   Flow ID for correlating frontend and backend telemetry
-   * @param {string | null} featureId  Feature name passed to PipelineOptions
-   * @returns {Promise<object>}   The configured engine instance
+   * @param {string} engineId - The identifier for the engine instance
+   * @param {string} serviceType - The type of message to be sent ("ai", "memories", "s2s")
+   * @param {string} purpose - The purpose of the request, used for telemetry tracking
+   * @param {string | null} modelId - The resolved model ID (already contains fallback logic)
+   * @param {string | null} flowId - Flow ID for correlating frontend and backend telemetry
+   * @param {string | null} featureId - Feature name passed to PipelineOptions
+   * @param {string} baseURL - The endpoint base URL for this engine instance
+   * @param {string} apiKey - The API key for this engine instance
+   * @returns {Promise<object>} - The configured engine instance
    */
   static async #createOpenAIEngine(
     engineId,
@@ -459,7 +555,9 @@ export class openAIEngine {
     purpose,
     modelId = null,
     flowId = null,
-    featureId = null
+    featureId = null,
+    baseURL,
+    apiKey
   ) {
     const extraHeadersPref = Services.prefs.getStringPref(
       "browser.smartwindow.extraHeaders",
@@ -475,9 +573,9 @@ export class openAIEngine {
 
     try {
       const engineInstance = await openAIEngine._createEngine({
-        apiKey: this.hasCustomEndpoint() ? this.apiKey : "",
+        apiKey,
         backend: "openai",
-        baseURL: this.endpoint,
+        baseURL,
         engineId,
         featureId,
         flowId,
@@ -518,7 +616,7 @@ export class openAIEngine {
     } catch (ex) {
       // Skip the token retry flow when using a custom endpoint,
       // as the retry logic only applies to FxAccounts tokens.
-      if (!this._is401Error(ex) || openAIEngine.hasCustomEndpoint()) {
+      if (!this._is401Error(ex) || this.isCustomEndpoint) {
         throw ex;
       }
 
@@ -575,7 +673,9 @@ export class openAIEngine {
       this.#purpose,
       this.model,
       this.#flowId,
-      this.feature
+      this.feature,
+      this.#baseURL,
+      this.#apiKey
     );
   }
 
@@ -615,7 +715,7 @@ export class openAIEngine {
     } catch (ex) {
       // Skip the token retry flow when using a custom endpoint,
       // as the retry logic only applies to FxAccounts tokens.
-      if (!this._is401Error(ex) || openAIEngine.hasCustomEndpoint()) {
+      if (!this._is401Error(ex) || this.isCustomEndpoint) {
         throw ex;
       }
 
@@ -676,7 +776,7 @@ XPCOMUtils.defineLazyPreferenceGetter(
   openAIEngine,
   "endpoint",
   ENDPOINT_PREF,
-  "https://mlpa-prod-prod-mozilla.global.ssl.fastly.net/v1"
+  DEFAULT_ENDPOINT
 );
 
 XPCOMUtils.defineLazyPreferenceGetter(openAIEngine, "apiKey", APIKEY_PREF, "");
@@ -728,6 +828,90 @@ export async function resolveChatModelChoice(
     );
     return null;
   }
+}
+
+/**
+ * Gets model metadata for a choice ID, with fallback
+ *
+ * @param {string} choiceId - Model choice ID (e.g., "1", "2", "3", "0")
+ * @returns {Promise<{model: string, ownerName: string}|null>} null if choiceId is falsy
+ */
+export async function getModelForChoice(choiceId = getCurrentModelChoiceId()) {
+  if (!choiceId) {
+    return null;
+  }
+
+  const labelId = FALLBACK_MODELS[choiceId]?.labelId;
+  const resolved = await resolveChatModelChoice(choiceId);
+  if (resolved) {
+    return { ...resolved, labelId };
+  }
+
+  if (choiceId in FALLBACK_MODELS) {
+    return FALLBACK_MODELS[choiceId];
+  }
+
+  return { model: "unknown", ownerName: "unknown" };
+}
+
+/**
+ *
+ * @type {{[key: string]: {model: string, ownerName: string}}|null}
+ * holds model metadata -- this should replace FALLBACK_MODELS where sync calls are needed
+ * see getCachedModelsData() below
+ */
+let _modelsDataCache = null;
+
+export async function refreshModelsDataCache() {
+  _modelsDataCache = null;
+  await getAllModelsData();
+}
+
+/**
+ * Gets metadata for all models, with fallback. Result is cached after first call.
+ *
+ * @returns {Promise<{[key: string]: {model: string, ownerName: string}}>}
+ */
+export async function getAllModelsData() {
+  if (_modelsDataCache) {
+    return _modelsDataCache;
+  }
+  const modelData = { ...FALLBACK_MODELS };
+  // RS reads from a local dump. Only the first call sets up RS state,
+  // subsequent calls are cached
+  const entries = await Promise.all(
+    ["1", "2", "3"].map(async id => [id, await getModelForChoice(id)])
+  );
+  for (const [id, data] of entries) {
+    // Preserve labelId from fallback when merging with RS data
+    modelData[id] = { ...data, labelId: FALLBACK_MODELS[id]?.labelId };
+  }
+  _modelsDataCache = modelData;
+  return _modelsDataCache;
+}
+
+/**
+ * Returns cached model data synchronously, or FALLBACK_MODELS if not yet fetched.
+ *
+ * @returns {{[key: string]: {model: string, ownerName: string}}}
+ */
+export function getCachedModelsData() {
+  return _modelsDataCache ?? FALLBACK_MODELS;
+}
+
+export function getCurrentModelName() {
+  return getCachedModelsData()[getCurrentModelChoiceId()]?.model ?? "";
+}
+
+export function getCurrentModelChoiceId() {
+  return Services.prefs.getStringPref(MODEL_CHOICE_PREF, "");
+}
+
+/**
+ * Clearls ModelsDataCache -- mostly used for testing
+ */
+export function _clearModelsDataCacheForTesting() {
+  _modelsDataCache = null;
 }
 
 /**
