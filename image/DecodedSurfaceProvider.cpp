@@ -238,7 +238,8 @@ nsresult DecodedSurfaceProvider::UpdateKey(
       wr::WrImageKey key = aManager->WrBridge()->GetNextImageKey();
       IntSize size = mSurface->GetSize();
       wr::ImageDescriptor descriptor(size, size.width * 4,
-                                     gfx::SurfaceFormat::R8G8B8A8);
+                                     wr::ImageFormat::RGBA8,
+                                     wr::OpacityType::HasAlphaChannel);
       aResources.AddHostGpuExternalImage(wr::ToExternalImageId(extId), key,
                                          descriptor);
       mGpuKey = Some(key);
